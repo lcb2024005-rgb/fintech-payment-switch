@@ -1,0 +1,21 @@
+// =============================================================================
+// Wallet Routes
+// =============================================================================
+
+const { Router } = require('express');
+const { authenticate } = require('../middleware/auth');
+const { idempotency } = require('../middleware/idempotency');
+const walletController = require('../controllers/walletController');
+
+const router = Router();
+
+// All wallet routes require authentication
+router.use(authenticate);
+
+// Get wallet balance
+router.get('/:id', walletController.getBalance);
+
+// Top up wallet — requires idempotency key
+router.post('/:id/topup', idempotency, walletController.topUp);
+
+module.exports = router;

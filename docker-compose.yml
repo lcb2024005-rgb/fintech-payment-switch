@@ -1,0 +1,150 @@
+# =============================================================================
+# AI-Powered Fintech Payment Gateway — Docker Compose
+# =============================================================================
+# Usage:
+#   docker-compose up --build        # Build and start all services
+#   docker-compose down -v           # Stop and remove volumes
+#   docker-compose logs -f gateway   # Tail gateway logs
+# =============================================================================
+
+version: "3.9"
+
+services:
+  # ── Node.js API Gateway ──────────────────────────────────────────────────
+  gateway:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    container_name: fintech-gateway
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=${NODE_ENV:-development}
+      - PORT=3000
+      - DATABASE_URL=${DATABASE_URL:-postgresql://gateway_user:gateway_secret_password@postgres:5432/payments_db}
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379}
+      - JWT_SECRET=${JWT_SECRET:-dev-jwt-secret-change-me}
+      - JWT_EXPIRY=${JWT_EXPIRY:-15m}
+      - JWT_REFRESH_EXPIRY=${JWT_REFRESH_EXPIRY:-7d}
+      - STRIPE_SECRET_KEY=${STRIPE_SECRET_KEY:-sk_test_placeholder}
+      - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET:-whsec_placeholder}
+      - AI_ENGINE_URL=${AI_ENGINE_URL:-http://ai-engine:8000}
+      - FRAUD_STREAM_NAME=${FRAUD_STREAM_NAME:-fraud:transactions}
+      - RATE_LIMIT_WINDOW_MS=${RATE_LIMIT_WINDOW_MS:-60000}
+      - RATE_LIMIT_MAX_REQUESTS=${RATE_LIMIT_MAX_REQUESTS:-5}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - gateway-net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  # ── Python AI Fraud Detection Engine ─────────────────────────────────────
+  ai-engine:
+    build:
+      context: ./ai-engine
+      dockerfile: Dockerfile
+    container_name: fintech-ai-engine
+    ports:
+      - "8000:8000"
+    environment:
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379}
+      - FRAUD_THRESHOLD=${FRAUD_THRESHOLD:-0.85}
+      - BLOCK_TTL=${BLOCK_TTL:-86400}
+      - FRAUD_STREAM_NAME=${FRAUD_STREAM_NAME:-fraud:transactions}
+      - FRAUD_CONSUMER_GROUP=${FRAUD_CONSUMER_GROUP:-fraud-detection-group}
+      - MODEL_PATH=/app/models
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - gateway-net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  # ── PostgreSQL Database ──────────────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    container_name: fintech-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-gateway_user}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-gateway_secret_password}
+      - POSTGRES_DB=${POSTGRES_DB:-payments_db}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./scripts/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    networks:
+      - gateway-net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-gateway_user} -d ${POSTGRES_DB:-payments_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ── Redis Cache & State ──────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: fintech-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis-data:/data
+    networks:
+      - gateway-net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Prometheus Monitoring ────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: fintech-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./infra/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    depends_on:
+      - gateway
+      - ai-engine
+    networks:
+      - gateway-net
+    restart: unless-stopped
+
+# ── Networks ─────────────────────────────────────────────────────────────────
+networks:
+  gateway-net:
+    driver: bridge
+    name: fintech-gateway-network
+
+# ── Volumes ──────────────────────────────────────────────────────────────────
+volumes:
+  postgres-data:
+    name: fintech-postgres-data
+  redis-data:
+    name: fintech-redis-data
+  prometheus-data:
+    name: fintech-prometheus-data

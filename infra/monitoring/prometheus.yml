@@ -1,0 +1,40 @@
+# =============================================================================
+# Prometheus Scrape Configuration
+# =============================================================================
+# Scrapes metrics from the Node.js gateway and Python AI engine
+# at 15-second intervals.
+# =============================================================================
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  scrape_timeout: 10s
+
+  external_labels:
+    cluster: "fintech-gateway"
+    environment: "development"
+
+# ── Scrape Targets ────────────────────────────────────────────────────────────
+scrape_configs:
+  # Node.js API Gateway
+  - job_name: "gateway"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["gateway:3000"]
+        labels:
+          service: "api-gateway"
+          language: "nodejs"
+
+  # Python AI Fraud Detection Engine
+  - job_name: "ai-engine"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["ai-engine:8000"]
+        labels:
+          service: "fraud-detection"
+          language: "python"
+
+  # Prometheus self-monitoring
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]

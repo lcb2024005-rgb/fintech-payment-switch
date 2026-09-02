@@ -1,0 +1,110 @@
+// =============================================================================
+// Express Application Setup
+// =============================================================================
+// Configures middleware stack and mounts all route handlers.
+// =============================================================================
+
+const express = require('express');
+const cors = require('cors');
+const helmet = require('helmet');
+const morgan = require('morgan');
+
+const { ipBlocker } = require('./middleware/ipBlocker');
+const { payloadSizeGuard } = require('./middleware/security');
+const { errorHandler } = require('./middleware/errorHandler');
+const { httpRequestDuration } = require('./routes/health');
+
+// Route imports
+const authRoutes = require('./routes/auth');
+const paymentRoutes = require('./routes/payments');
+const walletRoutes = require('./routes/wallets');
+const webhookRoutes = require('./routes/webhooks');
+const healthRoutes = require('./routes/health');
+
+const app = express();
+
+// =============================================================================
+// Global Middleware Stack (order matters)
+// =============================================================================
+
+// 1. Security headers (Helmet)
+app.use(helmet());
+
+// 2. CORS
+app.use(cors({
+  origin: process.env.CORS_ORIGIN || '*',
+  methods: ['GET', 'POST', 'PUT', 'DELETE'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key'],
+}));
+
+// 3. Request timing for Prometheus metrics
+app.use((req, res, next) => {
+  const end = httpRequestDuration.startTimer();
+  res.on('finish', () => {
+    end({
+      method: req.method,
+      route: req.route?.path || req.path,
+      status_code: res.statusCode,
+    });
+  });
+  next();
+});
+
+// 4. IP Blocker — check Redis blacklist before processing any request
+app.use(ipBlocker);
+
+// 5. HTTP request logging
+app.use(morgan('combined', {
+  skip: (req) => req.path === '/health' || req.path === '/metrics',
+}));
+
+// 6. Payload size enforcement (10KB max) — secondary defense
+app.use(payloadSizeGuard(10240));
+
+// 7. JSON body parser (with built-in size limit)
+// NOTE: Webhook routes need raw body, so they use express.raw() in their own router.
+// This middleware must come AFTER webhook routes are mounted if they share a prefix,
+// but since webhooks are on /api/v1/webhooks with their own parser, this is safe.
+app.use((req, res, next) => {
+  // Skip JSON parsing for webhook endpoints (they need raw body)
+  if (req.path.startsWith('/api/v1/webhooks')) {
+    return next();
+  }
+  express.json({ limit: '10kb' })(req, res, next);
+});
+
+// =============================================================================
+// Route Mounting
+// =============================================================================
+
+// Health & metrics (no auth required)
+app.use('/', healthRoutes);
+
+// Webhook routes (raw body parser, no standard JSON parsing)
+app.use('/api/v1/webhooks', webhookRoutes);
+
+// Auth routes (rate-limited)
+app.use('/api/v1/auth', authRoutes);
+
+// Payment routes (auth + idempotency + security)
+app.use('/api/v1/payments', paymentRoutes);
+
+// Wallet routes (auth + idempotency)
+app.use('/api/v1/wallets', walletRoutes);
+
+// =============================================================================
+// 404 Handler
+// =============================================================================
+app.use((req, res) => {
+  res.status(404).json({
+    error: 'Not Found',
+    message: `Route ${req.method} ${req.path} does not exist.`,
+  });
+});
+
+// =============================================================================
+// Global Error Handler (must be last)
+// =============================================================================
+app.use(errorHandler);
+
+module.exports = app;
