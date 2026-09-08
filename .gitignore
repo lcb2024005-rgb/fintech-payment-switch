@@ -22,10 +22,10 @@ build/
 ai-engine/models/*.joblib
 ai-engine/models/*.pkl
 !ai-engine/models/.gitkeep
-
 # =============================================================================
 # IDE & OS
 # =============================================================================
+.antigravity-ide/
 .vscode/
 .idea/
 *.swp
