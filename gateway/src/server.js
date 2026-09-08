@@ -9,6 +9,7 @@ const config = require('./config');
 const logger = require('./utils/logger');
 const { pool } = require('./config/database');
 const { redis } = require('./config/redis');
+const outboxDispatcher = require('./services/outboxDispatcher');
 
 const PORT = config.port;
 
@@ -18,11 +19,17 @@ const server = app.listen(PORT, () => {
     env: config.env,
     port: PORT,
   });
+
+  // Start outbox event dispatcher (polls Postgres, publishes to Redis)
+  outboxDispatcher.start();
 });
 
 // ── Graceful Shutdown ────────────────────────────────────────────────────────
 const shutdown = async (signal) => {
   logger.info(`${signal} received. Starting graceful shutdown...`);
+
+  // Stop outbox dispatcher first (no new publishes)
+  outboxDispatcher.stop();
 
   // Stop accepting new connections
   server.close(async () => {

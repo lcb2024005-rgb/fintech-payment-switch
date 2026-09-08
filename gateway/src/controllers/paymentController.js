@@ -8,7 +8,6 @@
 const { v4: uuidv4 } = require('uuid');
 const { getClient, query } = require('../config/database');
 const { createPaymentIntent } = require('../services/paymentService');
-const { publishTransaction } = require('../services/fraudStream');
 const logger = require('../utils/logger');
 
 /**
@@ -120,7 +119,7 @@ const createPayment = async (req, res, next) => {
     const ledgerResult = await client.query(
       `INSERT INTO ledger_entries 
         (payment_id, sender_id, recipient_id, amount, currency, type, status, idempotency_key, description, ip_address, metadata)
-       VALUES ($1, $2, $3, $4, $5, 'payment', 'processing', $6, $7, $8, $9)
+       VALUES ($1, $2, $3, $4, $5, 'payment', 'pending', $6, $7, $8, $9)
        RETURNING *`,
       [
         paymentId,
@@ -173,27 +172,32 @@ const createPayment = async (req, res, next) => {
       );
     }
 
-    // ── COMMIT ───────────────────────────────────────────────────────────
-    await client.query('COMMIT');
-
-    logger.info('Payment processed', {
-      paymentId,
-      senderId,
-      recipientId,
-      amount: paymentAmount,
-      stripeId: stripePaymentIntent?.id,
-    });
-
-    // ── Publish to fraud detection stream (async, non-blocking) ──────────
-    publishTransaction({
+    // ── Insert outbox event (same ACID transaction — guaranteed delivery) ──
+    const outboxPayload = {
       paymentId,
       userId: senderId,
       amount: paymentAmount,
       currency: paymentCurrency,
       ip: clientIp,
       recipientId,
-    }).catch((err) => {
-      logger.error('Fraud stream publish error (non-critical)', { error: err.message });
+      timestamp: Date.now(),
+    };
+
+    await client.query(
+      `INSERT INTO outbox_events (event_type, payload, status)
+       VALUES ($1, $2, 'pending')`,
+      ['fraud_check', JSON.stringify(outboxPayload)]
+    );
+
+    // ── COMMIT ───────────────────────────────────────────────────────────
+    await client.query('COMMIT');
+
+    logger.info('Payment processed (outbox event queued)', {
+      paymentId,
+      senderId,
+      recipientId,
+      amount: paymentAmount,
+      stripeId: stripePaymentIntent?.id,
     });
 
     // ── Response ─────────────────────────────────────────────────────────

@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
     type                    VARCHAR(20) NOT NULL
                             CONSTRAINT valid_type CHECK (type IN ('payment', 'topup', 'refund', 'withdrawal')),
     status                  VARCHAR(20) NOT NULL DEFAULT 'pending'
-                            CONSTRAINT valid_status CHECK (status IN ('pending', 'processing', 'completed', 'failed', 'refunded')),
+                            CONSTRAINT valid_status CHECK (status IN ('pending', 'processing', 'completed', 'failed', 'refunded', 'approved', 'blocked', 'settled')),
     stripe_payment_intent_id VARCHAR(255),
     idempotency_key         VARCHAR(255) UNIQUE,
     description             TEXT,
@@ -110,6 +110,78 @@ CREATE TRIGGER trigger_users_updated_at
 CREATE TRIGGER trigger_wallets_updated_at
     BEFORE UPDATE ON wallets
     FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+-- =============================================================================
+-- SETTLEMENTS TABLE (immutable double-entry audit trail)
+-- =============================================================================
+CREATE TABLE IF NOT EXISTS settlements (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    payment_id      UUID NOT NULL,
+    sender_id       UUID NOT NULL REFERENCES users(id),
+    recipient_id    UUID NOT NULL REFERENCES users(id),
+    amount          NUMERIC(15, 2) NOT NULL
+                    CONSTRAINT settlement_positive_amount CHECK (amount > 0),
+    currency        VARCHAR(3) NOT NULL DEFAULT 'USD',
+    fraud_score     NUMERIC(4, 3),
+    settled_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Settlement indexes
+CREATE INDEX IF NOT EXISTS idx_settlements_payment_id ON settlements(payment_id);
+CREATE INDEX IF NOT EXISTS idx_settlements_sender ON settlements(sender_id);
+CREATE INDEX IF NOT EXISTS idx_settlements_recipient ON settlements(recipient_id);
+CREATE INDEX IF NOT EXISTS idx_settlements_settled_at ON settlements(settled_at DESC);
+
+-- =============================================================================
+-- IDEMPOTENCY KEYS TABLE (durable request deduplication)
+-- =============================================================================
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    key             VARCHAR(255) PRIMARY KEY,
+    payload_hash    VARCHAR(64) NOT NULL,
+    status          VARCHAR(20) NOT NULL DEFAULT 'processing'
+                    CONSTRAINT valid_idem_status CHECK (status IN ('processing', 'completed', 'failed')),
+    response_code   INTEGER,
+    response_body   JSONB,
+    created_at      TIMESTAMPTZ DEFAULT NOW(),
+    expires_at      TIMESTAMPTZ DEFAULT NOW() + INTERVAL '24 hours'
+);
+
+CREATE INDEX IF NOT EXISTS idx_idempotency_expires ON idempotency_keys(expires_at);
+
+-- =============================================================================
+-- OUTBOX EVENTS TABLE (transactional outbox for reliable event publishing)
+-- =============================================================================
+CREATE TABLE IF NOT EXISTS outbox_events (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    event_type      VARCHAR(50) NOT NULL,
+    payload         JSONB NOT NULL,
+    status          VARCHAR(20) NOT NULL DEFAULT 'pending'
+                    CONSTRAINT valid_outbox_status CHECK (status IN ('pending', 'processed', 'failed')),
+    attempts        INTEGER DEFAULT 0,
+    created_at      TIMESTAMPTZ DEFAULT NOW(),
+    processed_at    TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox_events(status) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_outbox_created_at ON outbox_events(created_at DESC);
+
+-- =============================================================================
+-- SEED DATA — Dummy User for Development
+-- =============================================================================
+-- Email: demo@fintech.io | Password: password123
+-- Pre-hashed with bcrypt (12 rounds) to match authController.js SALT_ROUNDS
+-- =============================================================================
+
+INSERT INTO users (email, password_hash)
+VALUES (
+    'demo@fintech.io',
+    '$2a$12$Z.qyU9JKfwhk15IZbd3DXe1nSIAMHdPBasSlb2hJ1tK4kj/4ujW5e'
+) ON CONFLICT (email) DO NOTHING;
+
+-- Create wallet with $10,000 starting balance for the demo user
+INSERT INTO wallets (user_id, balance, currency)
+SELECT id, 10000.00, 'USD' FROM users WHERE email = 'demo@fintech.io'
+ON CONFLICT (user_id) DO NOTHING;
 
 -- =============================================================================
 -- INFORMATIONAL

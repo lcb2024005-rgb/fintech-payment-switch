@@ -180,12 +180,10 @@ describe('Payment Controller', () => {
       expect(mockClient.query).toHaveBeenCalledWith('BEGIN');
       expect(mockClient.query).toHaveBeenCalledWith('COMMIT');
 
-      // Verify fraud stream was published
-      expect(publishTransaction).toHaveBeenCalledWith(
-        expect.objectContaining({
-          paymentId: 'mock-payment-uuid',
-          amount: 100.50,
-        })
+      // Verify outbox event was inserted (transactional outbox pattern)
+      expect(mockClient.query).toHaveBeenCalledWith(
+        expect.stringContaining('INSERT INTO outbox_events'),
+        expect.arrayContaining(['fraud_check'])
       );
 
       // Verify client was released

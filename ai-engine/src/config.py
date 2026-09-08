@@ -11,6 +11,9 @@ from typing import Optional
 class Settings(BaseSettings):
     """Application configuration loaded from environment variables."""
 
+    # PostgreSQL
+    database_url: str = "postgresql://gateway_user:gateway_secret_password@postgres:5432/payments_db"
+
     # Redis
     redis_url: str = "redis://localhost:6379"
 
@@ -24,6 +27,9 @@ class Settings(BaseSettings):
     # Redis Streams
     fraud_stream_name: str = "fraud:transactions"
     fraud_consumer_group: str = "fraud-detection-group"
+    ledger_stream_name: str = "ledger:settlements"
+    dlq_stream_name: str = "fraud:dlq"
+    max_retries: int = 3
     consumer_name: Optional[str] = None  # Auto-generated from hostname
 
     # Logging

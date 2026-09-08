@@ -1,25 +1,37 @@
 // =============================================================================
-// Idempotency Middleware
+// Idempotency Middleware (Postgres-Backed)
 // =============================================================================
-// Uses Redis SETNX (SET NX) to implement distributed locks for preventing
-// duplicate payment processing from client retries or double-clicks.
+// Guarantees exactly-once payment execution using a durable Postgres table.
+// Stores the idempotency key alongside a SHA-256 hash of the request payload.
+//
+// Behaviour:
+//   1. Missing Idempotency-Key header → 400
+//   2. Key exists, payload hash matches, status='completed' → return cached response
+//   3. Key exists, payload hash differs → 409 Conflict
+//   4. Key exists, status='processing' → 409 (in-flight duplicate)
+//   5. Key is new → INSERT row, proceed, update with response on completion
 // =============================================================================
 
-const { redis } = require('../config/redis');
+const crypto = require('crypto');
+const { getClient } = require('../config/database');
 const logger = require('../utils/logger');
 
-const IDEMPOTENCY_TTL = 86400; // 24 hours in seconds
-const LOCK_TTL = 30; // 30 second lock for in-flight requests
+/**
+ * Compute a deterministic SHA-256 hash of the request body.
+ * Ensures that two requests with the same key but different payloads are rejected.
+ */
+const hashPayload = (body) => {
+  const normalized = JSON.stringify(body || {});
+  return crypto.createHash('sha256').update(normalized).digest('hex');
+};
 
 /**
- * Middleware: Enforce idempotency on payment endpoints.
- * Reads the `Idempotency-Key` header. If the key has been seen before,
- * returns the cached response. If new, locks and allows the request.
+ * Middleware: Enforce Postgres-backed idempotency on payment endpoints.
  */
 const idempotency = async (req, res, next) => {
   const idempotencyKey = req.headers['idempotency-key'];
 
-  // If no idempotency key is provided, skip this middleware
+  // ── Guard: header required ──────────────────────────────────────────────
   if (!idempotencyKey) {
     return res.status(400).json({
       error: 'Missing Idempotency-Key',
@@ -27,65 +39,100 @@ const idempotency = async (req, res, next) => {
     });
   }
 
-  const cacheKey = `idempotency:${idempotencyKey}`;
-  const lockKey = `idempotency:lock:${idempotencyKey}`;
+  const payloadHash = hashPayload(req.body);
+  let client;
 
   try {
-    // Check if a response is already cached for this key
-    const cachedResponse = await redis.get(cacheKey);
+    client = await getClient();
 
-    if (cachedResponse) {
-      logger.info('Idempotent request — returning cached response', {
-        idempotencyKey,
-        ip: req.ip,
-      });
+    // ── Check for existing key ────────────────────────────────────────────
+    const existing = await client.query(
+      'SELECT key, payload_hash, status, response_code, response_body FROM idempotency_keys WHERE key = $1',
+      [idempotencyKey]
+    );
 
-      const parsed = JSON.parse(cachedResponse);
-      return res.status(parsed.statusCode).json(parsed.body);
+    if (existing.rows.length > 0) {
+      const row = existing.rows[0];
+
+      // Payload mismatch → 409 Conflict
+      if (row.payload_hash !== payloadHash) {
+        client.release();
+        logger.warn('Idempotency key reused with different payload', {
+          idempotencyKey,
+          ip: req.ip,
+        });
+        return res.status(409).json({
+          error: 'Conflict',
+          message: 'This Idempotency-Key has already been used with a different request payload.',
+        });
+      }
+
+      // Already completed → return cached response
+      if (row.status === 'completed' && row.response_body) {
+        client.release();
+        logger.info('Idempotent request — returning cached response', {
+          idempotencyKey,
+          ip: req.ip,
+        });
+        return res.status(row.response_code || 200).json(row.response_body);
+      }
+
+      // Still processing → reject concurrent duplicate
+      if (row.status === 'processing') {
+        client.release();
+        logger.warn('Idempotent request — duplicate in-flight', {
+          idempotencyKey,
+          ip: req.ip,
+        });
+        return res.status(409).json({
+          error: 'Conflict',
+          message: 'A request with this Idempotency-Key is currently being processed. Please retry shortly.',
+        });
+      }
     }
 
-    // Attempt to acquire a distributed lock (SETNX with TTL)
-    const lockAcquired = await redis.set(lockKey, '1', 'NX', 'EX', LOCK_TTL);
+    // ── New key → insert as 'processing' ──────────────────────────────────
+    await client.query(
+      `INSERT INTO idempotency_keys (key, payload_hash, status)
+       VALUES ($1, $2, 'processing')
+       ON CONFLICT (key) DO NOTHING`,
+      [idempotencyKey, payloadHash]
+    );
 
-    if (!lockAcquired) {
-      // Another request with the same key is currently being processed
-      logger.warn('Idempotent request — duplicate in-flight', {
-        idempotencyKey,
-        ip: req.ip,
-      });
+    client.release();
 
-      return res.status(409).json({
-        error: 'Conflict',
-        message: 'A request with this Idempotency-Key is currently being processed. Please retry shortly.',
-      });
-    }
-
-    // Intercept the response to cache it
+    // ── Intercept response to persist the result ──────────────────────────
     const originalJson = res.json.bind(res);
     res.json = (body) => {
-      // Cache the response for future duplicate requests
-      const responseToCache = JSON.stringify({
-        statusCode: res.statusCode,
-        body,
-      });
-
-      redis
-        .set(cacheKey, responseToCache, 'EX', IDEMPOTENCY_TTL)
-        .then(() => redis.del(lockKey))
+      // Fire-and-forget: update the idempotency row with the response
+      const updateQuery = `
+        UPDATE idempotency_keys
+        SET status = 'completed', response_code = $1, response_body = $2
+        WHERE key = $3
+      `;
+      // Use the pool directly (client was released)
+      const { query: poolQuery } = require('../config/database');
+      poolQuery(updateQuery, [res.statusCode, JSON.stringify(body), idempotencyKey])
         .catch((err) => {
-          logger.error('Failed to cache idempotent response', { error: err.message });
+          logger.error('Failed to persist idempotency response', { error: err.message });
         });
 
       return originalJson(body);
     };
 
-    // Attach the idempotency key to the request for downstream use
+    // Attach key to request for downstream use
     req.idempotencyKey = idempotencyKey;
 
     next();
   } catch (err) {
-    // Clean up lock on error
-    await redis.del(lockKey).catch(() => {});
+    if (client) client.release();
+
+    // Mark as failed so retries can proceed
+    const { query: poolQuery } = require('../config/database');
+    poolQuery(
+      "UPDATE idempotency_keys SET status = 'failed' WHERE key = $1",
+      [idempotencyKey]
+    ).catch(() => {});
 
     logger.error('Idempotency middleware error', { error: err.message });
     next(err);

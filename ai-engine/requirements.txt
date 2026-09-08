@@ -19,6 +19,10 @@ imbalanced-learn==0.12.4
 # Model serialization
 joblib==1.4.2
 
+# PostgreSQL (async)
+psycopg[binary]==3.2.4
+psycopg-pool==3.2.4
+
 # Data validation
 pydantic==2.10.4
 pydantic-settings==2.7.1

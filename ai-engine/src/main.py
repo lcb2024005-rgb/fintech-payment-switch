@@ -18,6 +18,7 @@ from .config import settings
 from .model.fraud_model import fraud_model
 from .schemas.transaction import TransactionInput, FraudScore, HealthResponse
 from .services.scorer import score_transaction, get_redis, close_redis
+from .services.db import init_pool as init_db_pool, close_pool as close_db_pool
 from .worker import worker
 
 # ── Logging Setup ─────────────────────────────────────────────────────────────
@@ -71,6 +72,13 @@ async def lifespan(app: FastAPI):
     else:
         logger.warning("⚠️ ML models not found — using rule-based fallback scoring")
 
+    # Initialize Postgres connection pool
+    try:
+        await init_db_pool()
+        logger.info("✅ PostgreSQL connection pool initialized")
+    except Exception as e:
+        logger.error("Failed to initialize Postgres pool: %s", str(e))
+
     # Start Redis Streams consumer worker in background
     try:
         _worker_task = asyncio.create_task(worker.start())
@@ -84,6 +92,7 @@ async def lifespan(app: FastAPI):
     logger.info("Shutting down AI engine...")
     await worker.stop()
     await close_redis()
+    await close_db_pool()
 
     if _worker_task and not _worker_task.done():
         _worker_task.cancel()
