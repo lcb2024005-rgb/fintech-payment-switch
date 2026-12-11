@@ -1,171 +1,90 @@
-// =============================================================================
-// Outbox Event Dispatcher
-// =============================================================================
-// Background worker that polls the outbox_events table and reliably publishes
-// events to Redis Streams. Uses SELECT ... FOR UPDATE SKIP LOCKED to prevent
-// duplicate processing across multiple gateway instances.
-//
-// Guarantees: Events co-committed with payment data are eventually published
-// to Redis, even if the gateway crashes between COMMIT and XADD.
-// =============================================================================
-
-const { getClient } = require('../config/database');
+const { query } = require('../config/database');
 const { redis } = require('../config/redis');
+const { charge } = require('./charge');
 const config = require('../config');
 const logger = require('../utils/logger');
 
-const POLL_INTERVAL_MS = 5000; // 5 seconds
-const BATCH_SIZE = 20;
-const MAX_ATTEMPTS = 5;
+const streams = {
+  fraud_check: { name: config.fraudStream.name, expected: 'pending' },
+  settlement: { name: process.env.LEDGER_STREAM_NAME || 'ledger:settlements', expected: 'completed' },
+};
+const batchSize = 16;
+let timer;
+let active;
 
-let intervalHandle = null;
-
-/**
- * Process a single batch of pending outbox events.
- * Uses SELECT ... FOR UPDATE SKIP LOCKED for safe concurrent polling.
- */
-const processBatch = async () => {
-  let client;
-
+async function deliver(row) {
+  const { paymentId } = row.payload;
+  let status = 'processed';
+  let delay = 0;
   try {
-    client = await getClient();
-    await client.query('BEGIN');
-
-    // Fetch pending events with row-level lock (skip already-locked rows)
-    const result = await client.query(
-      `SELECT id, event_type, payload, attempts
-       FROM outbox_events
-       WHERE status = 'pending'
-       ORDER BY created_at ASC
-       LIMIT $1
-       FOR UPDATE SKIP LOCKED`,
-      [BATCH_SIZE]
-    );
-
-    if (result.rows.length === 0) {
-      await client.query('COMMIT');
-      client.release();
-      return;
-    }
-
-    for (const row of result.rows) {
-      try {
-        const payload = typeof row.payload === 'string'
-          ? JSON.parse(row.payload)
-          : row.payload;
-
-        // Publish to the appropriate Redis stream based on event type
-        const streamName = getStreamName(row.event_type);
-
-        await redis.xadd(
-          streamName,
-          '*',
-          'payment_id', payload.paymentId || '',
-          'user_id', payload.userId || '',
-          'amount', String(payload.amount || 0),
-          'currency', payload.currency || 'USD',
-          'ip', payload.ip || 'unknown',
-          'recipient_id', payload.recipientId || '',
-          'timestamp', String(payload.timestamp || Date.now())
-        );
-
-        // Mark as processed
-        await client.query(
-          `UPDATE outbox_events
-           SET status = 'processed', processed_at = NOW()
-           WHERE id = $1`,
-          [row.id]
-        );
-
-        logger.debug('Outbox event published', {
-          eventId: row.id,
-          eventType: row.event_type,
-          stream: streamName,
-        });
-      } catch (publishErr) {
-        // Increment attempt counter
-        const newAttempts = (row.attempts || 0) + 1;
-
-        if (newAttempts >= MAX_ATTEMPTS) {
-          await client.query(
-            `UPDATE outbox_events
-             SET status = 'failed', attempts = $1, processed_at = NOW()
-             WHERE id = $2`,
-            [newAttempts, row.id]
-          );
-          logger.error('Outbox event permanently failed after max attempts', {
-            eventId: row.id,
-            attempts: newAttempts,
-            error: publishErr.message,
-          });
-        } else {
-          await client.query(
-            `UPDATE outbox_events SET attempts = $1 WHERE id = $2`,
-            [newAttempts, row.id]
-          );
-          logger.warn('Outbox event publish failed, will retry', {
-            eventId: row.id,
-            attempt: newAttempts,
-            error: publishErr.message,
-          });
-        }
+    if (row.event_type === 'charge') {
+      // Never recreate an ambiguous charge beyond the provider's retry window.
+      if (row.expired) {
+        status = 'failed';
+        logger.error('Reconcile expired payment manually', { paymentId });
+      } else {
+        await charge(paymentId);
+      }
+    } else {
+      const stream = streams[row.event_type];
+      if (!stream) throw Error('Unknown event type');
+      const pending = await query(
+        `SELECT 1 FROM ledger_entries WHERE payment_id=$1 AND status=$2 AND type='payment'
+           AND metadata->>'flow'='v2'`, [paymentId, stream.expected]);
+      if (pending.rowCount) {
+        await redis.xadd(stream.name, '*', 'payment_id', paymentId);
+        // Verify durable progress later. A Redis restart cannot strand a payment.
+        status = 'pending';
+        delay = 300;
       }
     }
-
-    await client.query('COMMIT');
-    client.release();
-
-    if (result.rows.length > 0) {
-      logger.info('Outbox dispatcher processed %d events', result.rows.length);
-    }
   } catch (err) {
-    if (client) {
-      await client.query('ROLLBACK').catch(() => {});
-      client.release();
-    }
-    logger.error('Outbox dispatcher batch error', { error: err.message });
+    status = 'pending';
+    delay = Math.min(300, 2 ** Math.min(row.attempts, 9));
+    logger.warn('Delivery deferred', { paymentId, event: row.event_type, error: err.message });
   }
-};
+  // An expired lease may have been reclaimed. Do not overwrite the new owner's result.
+  await query(
+    `UPDATE outbox_events SET status=$2::varchar, next_attempt_at=NOW()+$3*INTERVAL '1 second',
+       processed_at=CASE WHEN $2::varchar='processed' THEN NOW() END
+     WHERE id=$1 AND attempts=$4 AND status='pending'`, [row.id, status, delay, row.attempts]);
+}
 
-/**
- * Map event types to Redis stream names.
- */
-const getStreamName = (eventType) => {
-  switch (eventType) {
-    case 'fraud_check':
-      return config.fraudStream.name;
-    default:
-      return config.fraudStream.name;
-  }
-};
+async function processBatch() {
+  // Claim with one short transaction. Never hold a connection during network I/O.
+  const { rows } = await query(
+    `WITH batch AS (
+       SELECT id FROM outbox_events WHERE status='pending' AND next_attempt_at<=NOW()
+       ORDER BY next_attempt_at,created_at LIMIT $1 FOR UPDATE SKIP LOCKED
+     ) UPDATE outbox_events e SET next_attempt_at=NOW()+INTERVAL '3 minutes',
+          attempts=COALESCE(attempts,0)+1
+       FROM batch WHERE e.id=batch.id
+       RETURNING e.*, e.created_at < NOW()-INTERVAL '23 hours' AS expired`, [batchSize]);
+  const outcomes = await Promise.allSettled(rows.map(deliver));
+  const failed = outcomes.find(result => result.status === 'rejected');
+  if (failed) throw failed.reason;
+  return rows.length;
+}
 
-/**
- * Start the outbox dispatcher (polling loop).
- */
-const start = () => {
-  if (intervalHandle) {
-    logger.warn('Outbox dispatcher already running');
-    return;
-  }
+function start() {
+  if (timer) return;
+  timer = setInterval(() => {
+    if (active) return;
+    active = (async () => {
+      // Drain full batches immediately. A single timer bounds concurrent work.
+      while (timer) {
+        if (await processBatch() < batchSize) break;
+      }
+    })()
+      .catch(err => logger.error('Outbox batch failed', { error: err.message }))
+      .finally(() => { active = null; });
+  }, 500);
+}
 
-  intervalHandle = setInterval(processBatch, POLL_INTERVAL_MS);
-
-  logger.info('Outbox dispatcher started', {
-    pollIntervalMs: POLL_INTERVAL_MS,
-    batchSize: BATCH_SIZE,
-    maxAttempts: MAX_ATTEMPTS,
-  });
-};
-
-/**
- * Stop the outbox dispatcher.
- */
-const stop = () => {
-  if (intervalHandle) {
-    clearInterval(intervalHandle);
-    intervalHandle = null;
-    logger.info('Outbox dispatcher stopped');
-  }
-};
+async function stop() {
+  clearInterval(timer);
+  timer = null;
+  await active;
+}
 
 module.exports = { start, stop, processBatch };

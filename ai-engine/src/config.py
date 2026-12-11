@@ -4,7 +4,8 @@
 # Loads configuration from environment variables using Pydantic BaseSettings.
 # =============================================================================
 
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field
 from typing import Optional
 
 
@@ -21,7 +22,9 @@ class Settings(BaseSettings):
     model_path: str = "./models"
 
     # Fraud detection thresholds
-    fraud_threshold: float = 0.85
+    fraud_threshold: float = Field(default=0.85, gt=0, le=1)
+    fallback_threshold: float = Field(default=0.55, gt=0, le=1)
+    auto_block_ip: bool = False
     block_ttl: int = 86400  # 24 hours in seconds
 
     # Redis Streams
@@ -39,9 +42,7 @@ class Settings(BaseSettings):
     host: str = "0.0.0.0"
     port: int = 8000
 
-    class Config:
-        env_file = ".env"
-        env_file_encoding = "utf-8"
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
 
 settings = Settings()

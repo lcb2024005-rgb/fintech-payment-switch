@@ -5,6 +5,7 @@
 // and webhook event construction.
 // =============================================================================
 
+const { cents } = require('../utils/money');
 const stripe = require('../config/stripe');
 const config = require('../config');
 const logger = require('../utils/logger');
@@ -13,7 +14,7 @@ const logger = require('../utils/logger');
  * Create a Stripe PaymentIntent for a simulated charge.
  *
  * @param {Object} params
- * @param {number} params.amount - Amount in smallest currency unit (cents)
+ * @param {string} params.amount - Exact USD decimal from PostgreSQL
  * @param {string} params.currency - Three-letter currency code
  * @param {string} params.paymentId - Internal payment UUID for metadata
  * @param {string} [params.description] - Payment description
@@ -22,7 +23,7 @@ const logger = require('../utils/logger');
 const createPaymentIntent = async ({ amount, currency, paymentId, description }) => {
   try {
     const paymentIntent = await stripe.paymentIntents.create({
-      amount: Math.round(amount * 100), // Convert dollars to cents
+      amount: cents(amount),
       currency: currency.toLowerCase(),
       description: description || `Payment ${paymentId}`,
       metadata: {
@@ -35,7 +36,7 @@ const createPaymentIntent = async ({ amount, currency, paymentId, description })
       },
       confirm: true,
       payment_method: 'pm_card_visa', // Stripe test card token
-    });
+    }, { idempotencyKey: 'payment:' + paymentId });
 
     logger.info('Stripe PaymentIntent created', {
       paymentIntentId: paymentIntent.id,

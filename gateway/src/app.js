@@ -22,6 +22,9 @@ const webhookRoutes = require('./routes/webhooks');
 const healthRoutes = require('./routes/health');
 
 const app = express();
+if (process.env.TRUSTED_PROXY_CIDRS) {
+  app.set('trust proxy', process.env.TRUSTED_PROXY_CIDRS.split(',').map(s => s.trim()));
+}
 
 // =============================================================================
 // Global Middleware Stack (order matters)
@@ -43,15 +46,17 @@ app.use((req, res, next) => {
   res.on('finish', () => {
     end({
       method: req.method,
-      route: req.route?.path || req.path,
+      route: req.route ? (req.baseUrl + req.route.path) : 'unmatched',
       status_code: res.statusCode,
     });
   });
   next();
 });
 
-// 4. IP Blocker — check Redis blacklist before processing any request
-app.use(ipBlocker);
+// 4. IP Blocker — never block signed callbacks or health probes
+app.use('/api/v1/auth', ipBlocker);
+app.use('/api/v1/payments', ipBlocker);
+app.use('/api/v1/wallets', ipBlocker);
 
 // 5. HTTP request logging
 app.use(morgan('combined', {

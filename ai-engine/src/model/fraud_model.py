@@ -175,7 +175,7 @@ class FraudDetectionModel:
         score = 0.0
 
         # High amount flag
-        if amount > 10000:
+        if amount >= 10000:
             score += 0.4
         elif amount > 5000:
             score += 0.2
@@ -191,7 +191,7 @@ class FraudDetectionModel:
             import time
             ts = timestamp / 1000 if timestamp > 1e12 else timestamp
             hour = time.gmtime(ts).tm_hour
-            if hour < 5 or hour > 23:
+            if hour < 5 or hour == 23:
                 score += 0.15
 
         # Private/localhost IP (testing indicator)

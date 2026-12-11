@@ -1,246 +1,62 @@
-// =============================================================================
-// Payment Controller
-// =============================================================================
-// Handles payment creation with atomic SQL transactions, row-level locking,
-// Stripe charge processing, and async fraud stream publishing.
-// =============================================================================
+const { randomUUID } = require('node:crypto');
+const config = require('../config');
+const { query } = require('../config/database');
+const { transact } = require('../middleware/idempotency');
+const { validId, cents, decimal, available } = require('../utils/money');
 
-const { v4: uuidv4 } = require('uuid');
-const { getClient, query } = require('../config/database');
-const { createPaymentIntent } = require('../services/paymentService');
-const logger = require('../utils/logger');
-
-/**
- * POST /api/v1/payments
- * Create a new payment with atomic SQL transaction.
- *
- * Flow:
- * 1. BEGIN transaction
- * 2. Lock sender wallet (SELECT ... FOR UPDATE)
- * 3. Validate sufficient balance
- * 4. Deduct from sender, credit recipient
- * 5. Create ledger entry
- * 6. Process Stripe charge
- * 7. Map Stripe ID to ledger
- * 8. COMMIT (or ROLLBACK on failure)
- * 9. Publish to fraud stream (async, non-blocking)
- */
-const createPayment = async (req, res, next) => {
-  const client = await getClient();
-  const paymentId = uuidv4();
-
-  try {
-    const { recipientId, amount, currency, description } = req.body;
-    const senderId = req.user.id;
-    const clientIp = req.ip || req.connection.remoteAddress;
-
-    // ── Input Validation ─────────────────────────────────────────────────
-    if (!recipientId || !amount) {
-      return res.status(400).json({
-        error: 'Validation Error',
-        message: 'recipientId and amount are required.',
-      });
-    }
-
-    const paymentAmount = parseFloat(amount);
-
-    if (isNaN(paymentAmount) || paymentAmount <= 0) {
-      return res.status(400).json({
-        error: 'Validation Error',
-        message: 'Amount must be a positive number.',
-      });
-    }
-
-    if (senderId === recipientId) {
-      return res.status(400).json({
-        error: 'Validation Error',
-        message: 'Cannot send payment to yourself.',
-      });
-    }
-
-    const paymentCurrency = (currency || 'USD').toUpperCase();
-
-    // ── BEGIN Atomic Transaction ─────────────────────────────────────────
-    await client.query('BEGIN');
-
-    // Lock sender wallet with SELECT ... FOR UPDATE (prevents race conditions)
-    const senderWalletResult = await client.query(
-      'SELECT id, balance FROM wallets WHERE user_id = $1 FOR UPDATE',
-      [senderId]
-    );
-
-    if (senderWalletResult.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({
-        error: 'Not Found',
-        message: 'Sender wallet not found.',
-      });
-    }
-
-    const senderWallet = senderWalletResult.rows[0];
-    const senderBalance = parseFloat(senderWallet.balance);
-
-    // Check sufficient balance
-    if (senderBalance < paymentAmount) {
-      await client.query('ROLLBACK');
-      return res.status(422).json({
-        error: 'Insufficient Funds',
-        message: `Current balance ($${senderBalance.toFixed(2)}) is insufficient for this payment ($${paymentAmount.toFixed(2)}).`,
-      });
-    }
-
-    // Lock recipient wallet
-    const recipientWalletResult = await client.query(
-      'SELECT id, balance FROM wallets WHERE user_id = $1 FOR UPDATE',
-      [recipientId]
-    );
-
-    if (recipientWalletResult.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({
-        error: 'Not Found',
-        message: 'Recipient wallet not found.',
-      });
-    }
-
-    // ── Deduct from sender ───────────────────────────────────────────────
-    await client.query(
-      'UPDATE wallets SET balance = balance - $1, updated_at = NOW() WHERE user_id = $2',
-      [paymentAmount, senderId]
-    );
-
-    // ── Credit recipient ─────────────────────────────────────────────────
-    await client.query(
-      'UPDATE wallets SET balance = balance + $1, updated_at = NOW() WHERE user_id = $2',
-      [paymentAmount, recipientId]
-    );
-
-    // ── Create ledger entry ──────────────────────────────────────────────
-    const ledgerResult = await client.query(
-      `INSERT INTO ledger_entries 
-        (payment_id, sender_id, recipient_id, amount, currency, type, status, idempotency_key, description, ip_address, metadata)
-       VALUES ($1, $2, $3, $4, $5, 'payment', 'pending', $6, $7, $8, $9)
-       RETURNING *`,
-      [
-        paymentId,
-        senderId,
-        recipientId,
-        paymentAmount,
-        paymentCurrency,
-        req.idempotencyKey || null,
-        description || null,
-        clientIp,
-        JSON.stringify({ userAgent: req.headers['user-agent'] }),
-      ]
-    );
-
-    // ── Process Stripe charge ────────────────────────────────────────────
-    let stripePaymentIntent = null;
-    try {
-      stripePaymentIntent = await createPaymentIntent({
-        amount: paymentAmount,
-        currency: paymentCurrency,
-        paymentId,
-        description: description || `Payment from ${senderId} to ${recipientId}`,
-      });
-
-      // Map Stripe PaymentIntent ID to ledger entry
-      await client.query(
-        'UPDATE ledger_entries SET stripe_payment_intent_id = $1, status = $2 WHERE payment_id = $3',
-        [stripePaymentIntent.id, 'completed', paymentId]
-      );
-    } catch (stripeErr) {
-      // Stripe failure → mark as failed but still commit the ledger entry for audit
-      logger.error('Stripe charge failed, marking payment as failed', {
-        paymentId,
-        error: stripeErr.message,
-      });
-
-      await client.query(
-        'UPDATE ledger_entries SET status = $1 WHERE payment_id = $2',
-        ['failed', paymentId]
-      );
-
-      // Reverse balance changes
-      await client.query(
-        'UPDATE wallets SET balance = balance + $1, updated_at = NOW() WHERE user_id = $2',
-        [paymentAmount, senderId]
-      );
-      await client.query(
-        'UPDATE wallets SET balance = balance - $1, updated_at = NOW() WHERE user_id = $2',
-        [paymentAmount, recipientId]
-      );
-    }
-
-    // ── Insert outbox event (same ACID transaction — guaranteed delivery) ──
-    const outboxPayload = {
-      paymentId,
-      userId: senderId,
-      amount: paymentAmount,
-      currency: paymentCurrency,
-      ip: clientIp,
-      recipientId,
-      timestamp: Date.now(),
-    };
-
-    await client.query(
-      `INSERT INTO outbox_events (event_type, payload, status)
-       VALUES ($1, $2, 'pending')`,
-      ['fraud_check', JSON.stringify(outboxPayload)]
-    );
-
-    // ── COMMIT ───────────────────────────────────────────────────────────
-    await client.query('COMMIT');
-
-    logger.info('Payment processed (outbox event queued)', {
-      paymentId,
-      senderId,
-      recipientId,
-      amount: paymentAmount,
-      stripeId: stripePaymentIntent?.id,
-    });
-
-    // ── Response ─────────────────────────────────────────────────────────
-    const ledgerEntry = ledgerResult.rows[0];
-
-    res.status(201).json({
-      message: 'Payment processed successfully',
-      payment: {
-        id: paymentId,
-        senderId,
-        recipientId,
-        amount: paymentAmount,
-        currency: paymentCurrency,
-        status: stripePaymentIntent ? 'completed' : 'failed',
-        stripePaymentIntentId: stripePaymentIntent?.id || null,
-        idempotencyKey: req.idempotencyKey || null,
-        createdAt: ledgerEntry.created_at,
-      },
-    });
-  } catch (err) {
-    // ROLLBACK on any unhandled error
-    await client.query('ROLLBACK').catch(() => {});
-    logger.error('Payment transaction failed, rolled back', {
-      paymentId,
-      error: err.message,
-    });
-    next(err);
-  } finally {
-    client.release();
+function createPayment(req, res, next) {
+  const { recipientId, amount, currency = 'USD', description } = req.body || {};
+  const senderId = req.user.id;
+  const units = cents(amount);
+  if (!validId(recipientId) || senderId.toLowerCase() === recipientId.toLowerCase() ||
+      units === null || units < 50 || typeof currency !== 'string' || currency.toUpperCase() !== 'USD' ||
+      (description != null && (typeof description !== 'string' || description.length > 500 || description.includes('\0')))) {
+    return res.status(400).json({ error: 'Invalid recipient, description or USD amount ($0.50–$999,999.99)' });
   }
-};
+  return transact(req, res, next, 'payment', async (client, key) => {
+    if (config.provider === 'stripe-test' && /placeholder|replace_with/i.test(config.stripe.secretKey)) {
+      return { status: 503, body: { error: 'Stripe test key is not configured' } };
+    }
+    const wallets = await client.query(
+      `SELECT user_id, currency FROM wallets WHERE user_id IN ($1,$2)
+       ORDER BY user_id FOR UPDATE`, [senderId, recipientId]);
+    if (wallets.rowCount !== 2) return { status: 404, body: { error: 'Wallet not found' } };
+    if (wallets.rows.some(w => w.currency !== 'USD')) {
+      return { status: 422, body: { error: 'Currency mismatch' } };
+    }
+    const funds = await client.query(
+      `SELECT (${available}) >= $2::numeric AS sufficient FROM wallets w WHERE w.user_id=$1`,
+      [senderId, decimal(units)]);
+    if (!funds.rows[0].sufficient) return { status: 422, body: { error: 'Insufficient Funds' } };
 
-/**
- * GET /api/v1/payments/:id
- * Get a specific payment by ID.
- */
+    const id = randomUUID();
+    const ip = req.ip?.replace(/^::ffff:/, '') || null;
+    const result = await client.query(
+      `INSERT INTO ledger_entries
+        (payment_id,sender_id,recipient_id,amount,currency,type,status,idempotency_key,description,ip_address,metadata)
+       VALUES ($1,$2,$3,$4,'USD','payment','pending',$5,$6,$7,$8) RETURNING created_at`,
+      [id, senderId, recipientId, decimal(units), key, description || null, ip,
+        JSON.stringify({ flow: 'v2', provider: config.provider })]);
+    await client.query(
+      "INSERT INTO outbox_events(event_type,payload) VALUES ('fraud_check',$1)",
+      [JSON.stringify({ paymentId: id })]);
+    return { status: 201, body: {
+      message: 'Payment accepted for review',
+      payment: { id, senderId, recipientId, amount: units / 100, currency: 'USD',
+        status: 'pending', provider: config.provider, stripePaymentIntentId: null, idempotencyKey: req.idempotencyKey,
+        createdAt: result.rows[0].created_at },
+    } };
+  });
+}
+
 const getPayment = async (req, res, next) => {
   try {
     const { id } = req.params;
+    if (!validId(id)) return res.status(400).json({ error: 'Invalid payment ID' });
     const userId = req.user.id;
 
     const result = await query(
-      `SELECT * FROM ledger_entries 
+      `SELECT * FROM ledger_entries
        WHERE payment_id = $1 AND (sender_id = $2 OR recipient_id = $2)`,
       [id, userId]
     );
@@ -262,8 +78,9 @@ const getPayment = async (req, res, next) => {
         amount: parseFloat(entry.amount),
         currency: entry.currency,
         type: entry.type,
-        status: entry.status,
-        stripePaymentIntentId: entry.stripe_payment_intent_id,
+        status: entry.metadata?.flow === 'v2' && entry.status === 'completed' ? 'settling' : entry.status,
+        provider: entry.metadata?.provider,
+        stripePaymentIntentId: entry.metadata?.provider === 'simulated' ? null : entry.stripe_payment_intent_id,
         description: entry.description,
         fraudScore: entry.fraud_score ? parseFloat(entry.fraud_score) : null,
         createdAt: entry.created_at,
@@ -281,13 +98,20 @@ const getPayment = async (req, res, next) => {
 const listPayments = async (req, res, next) => {
   try {
     const userId = req.user.id;
+    for (const field of ['limit', 'offset']) {
+      const value = req.query[field];
+      if (value !== undefined && (typeof value !== 'string' || !/^\d{1,9}$/.test(value) ||
+          (field === 'limit' && Number(value) === 0))) {
+        return res.status(400).json({ error: 'Invalid pagination' });
+      }
+    }
     const limit = Math.min(parseInt(req.query.limit, 10) || 20, 100);
     const offset = parseInt(req.query.offset, 10) || 0;
 
     const result = await query(
-      `SELECT * FROM ledger_entries 
+      `SELECT * FROM ledger_entries
        WHERE sender_id = $1 OR recipient_id = $1
-       ORDER BY created_at DESC
+       ORDER BY created_at DESC, id DESC
        LIMIT $2 OFFSET $3`,
       [userId, limit, offset]
     );
@@ -299,8 +123,9 @@ const listPayments = async (req, res, next) => {
       amount: parseFloat(entry.amount),
       currency: entry.currency,
       type: entry.type,
-      status: entry.status,
-      stripePaymentIntentId: entry.stripe_payment_intent_id,
+      status: entry.metadata?.flow === 'v2' && entry.status === 'completed' ? 'settling' : entry.status,
+      provider: entry.metadata?.provider,
+      stripePaymentIntentId: entry.metadata?.provider === 'simulated' ? null : entry.stripe_payment_intent_id,
       createdAt: entry.created_at,
     }));
 

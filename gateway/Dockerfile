@@ -6,7 +6,7 @@
 # =============================================================================
 
 # ── Stage 1: Builder ────────────────────────────────────────────────────────
-FROM node:18-alpine AS builder
+FROM node:22-alpine AS builder
 
 WORKDIR /build
 
@@ -14,10 +14,10 @@ WORKDIR /build
 COPY package.json package-lock.json* ./
 
 # Install production dependencies only
-RUN npm ci --only=production && npm cache clean --force
+RUN npm ci --omit=dev && npm cache clean --force
 
 # ── Stage 2: Runtime ────────────────────────────────────────────────────────
-FROM node:18-alpine AS runtime
+FROM node:22-alpine AS runtime
 
 # Security: run as non-root user
 RUN addgroup -S appgroup && adduser -S appuser -G appgroup

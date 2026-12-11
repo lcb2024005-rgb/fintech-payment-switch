@@ -73,10 +73,15 @@ const start = async () => {
     blockMs,
   });
 
+  let cursor = '0-0';
   while (running) {
     try {
       // XREADGROUP — block for messages, process in batches
-      const results = await redis.xreadgroup(
+      // Redis 7. Recover work left pending by crashed or disconnected consumers.
+      const [next, claimed] = await redis.xautoclaim(
+        stream, consumerGroup, consumerName, 60000, cursor, 'COUNT', batchSize);
+      cursor = next;
+      const results = claimed.length ? [[stream, claimed]] : await redis.xreadgroup(
         'GROUP', consumerGroup, consumerName,
         'COUNT', batchSize,
         'BLOCK', blockMs,
@@ -87,7 +92,7 @@ const start = async () => {
         continue; // Timeout — no messages, loop again
       }
 
-      for (const [streamName, messages] of results) {
+      for (const [, messages] of results) {
         for (const [messageId, fields] of messages) {
           // Convert flat array [key, val, key, val, ...] to object
           const message = {};
@@ -99,19 +104,23 @@ const start = async () => {
 
           const success = await settle(message);
 
-          if (success) {
-            // ACK — remove from Pending Entries List
-            await redis.xack(stream, consumerGroup, messageId);
-            logger.debug('ACKed message %s', messageId);
-          } else {
-            // Don't ACK — message stays in PEL for retry
-            logger.warn('Settlement failed for message %s — will retry', messageId);
+          if (!success && !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(message.payment_id || '')) {
+            await redis.xadd(stream + ':dlq', '*', 'message_id', messageId, 'error', 'invalid payment id');
+          } else if (!success) {
+            logger.warn('Settlement failed, retaining for recovery', { messageId });
+            continue;
           }
+          // These work queues each have a single consumer group. The database
+          // retains the durable record, so acknowledged messages can be removed.
+          await redis.xack(stream, consumerGroup, messageId);
+          await redis.xdel(stream, messageId);
         }
       }
     } catch (err) {
+      if (!running) break;
       if (err.message && err.message.includes('NOGROUP')) {
         logger.error('Consumer group does not exist — recreating...');
+        redis.disconnect();
         await connect();
       } else {
         logger.error('Consumer loop error', { error: err.message });

@@ -1,69 +1,25 @@
-// =============================================================================
-// JWT Authentication Middleware
-// =============================================================================
-// Extracts and verifies the Bearer token from the Authorization header.
-// Attaches decoded user payload to req.user for downstream use.
-// =============================================================================
-
 const jwt = require('jsonwebtoken');
 const config = require('../config');
-const logger = require('../utils/logger');
+const { query } = require('../config/database');
+const { validId } = require('../utils/money');
 
-/**
- * Middleware: Verify JWT token from Authorization header.
- * Expects format: "Bearer <token>"
- */
-const authenticate = (req, res, next) => {
+async function authenticate(req, res, next) {
+  const token = /^Bearer ([^\s]+)$/.exec(req.headers.authorization || '')?.[1];
+  let decoded;
   try {
-    const authHeader = req.headers.authorization;
-
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return res.status(401).json({
-        error: 'Authentication required',
-        message: 'Missing or malformed Authorization header. Expected: Bearer <token>',
-      });
-    }
-
-    const token = authHeader.split(' ')[1];
-
-    if (!token) {
-      return res.status(401).json({
-        error: 'Authentication required',
-        message: 'Token not provided',
-      });
-    }
-
-    const decoded = jwt.verify(token, config.jwt.secret);
-
-    // Attach user info to request object
-    req.user = {
-      id: decoded.id,
-      email: decoded.email,
-    };
-
-    next();
-  } catch (err) {
-    if (err.name === 'TokenExpiredError') {
-      return res.status(401).json({
-        error: 'Token expired',
-        message: 'Your session has expired. Please login again or refresh your token.',
-      });
-    }
-
-    if (err.name === 'JsonWebTokenError') {
-      logger.warn('Invalid JWT token presented', { error: err.message, ip: req.ip });
-      return res.status(401).json({
-        error: 'Invalid token',
-        message: 'The provided token is invalid.',
-      });
-    }
-
-    logger.error('Authentication error', { error: err.message });
-    return res.status(500).json({
-      error: 'Authentication error',
-      message: 'An internal error occurred during authentication.',
-    });
+    decoded = jwt.verify(token, config.jwt.secret, { algorithms: ['HS256'] });
+    if (!validId(decoded.id)) throw Error('Invalid subject');
+  } catch {
+    return res.status(401).json({ error: 'Invalid or expired access token' });
   }
-};
+  try {
+    const { rows: [user] } = await query('SELECT id,email FROM users WHERE id=$1 AND is_active', [decoded.id]);
+    if (!user) return res.status(401).json({ error: 'Account unavailable' });
+    req.user = user;
+    return next();
+  } catch (err) {
+    return next(err);
+  }
+}
 
 module.exports = { authenticate };

@@ -103,10 +103,12 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+DROP TRIGGER IF EXISTS trigger_users_updated_at ON users;
 CREATE TRIGGER trigger_users_updated_at
     BEFORE UPDATE ON users
     FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 
+DROP TRIGGER IF EXISTS trigger_wallets_updated_at ON wallets;
 CREATE TRIGGER trigger_wallets_updated_at
     BEFORE UPDATE ON wallets
     FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
@@ -165,23 +167,7 @@ CREATE TABLE IF NOT EXISTS outbox_events (
 CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox_events(status) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_outbox_created_at ON outbox_events(created_at DESC);
 
--- =============================================================================
--- SEED DATA — Dummy User for Development
--- =============================================================================
--- Email: demo@fintech.io | Password: password123
--- Pre-hashed with bcrypt (12 rounds) to match authController.js SALT_ROUNDS
--- =============================================================================
-
-INSERT INTO users (email, password_hash)
-VALUES (
-    'demo@fintech.io',
-    '$2a$12$Z.qyU9JKfwhk15IZbd3DXe1nSIAMHdPBasSlb2hJ1tK4kj/4ujW5e'
-) ON CONFLICT (email) DO NOTHING;
-
--- Create wallet with $10,000 starting balance for the demo user
-INSERT INTO wallets (user_id, balance, currency)
-SELECT id, 10000.00, 'USD' FROM users WHERE email = 'demo@fintech.io'
-ON CONFLICT (user_id) DO NOTHING;
+-- Optional development fixtures are created explicitly by scripts/seed.js.
 
 -- =============================================================================
 -- INFORMATIONAL
@@ -190,3 +176,15 @@ DO $$
 BEGIN
     RAISE NOTICE '✅ Database schema initialized successfully.';
 END $$;
+
+-- Pause all v1 writers first. Duplicate IDs must be investigated, never silently deleted.
+ALTER TABLE outbox_events ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+CREATE UNIQUE INDEX IF NOT EXISTS uq_payment ON ledger_entries(payment_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_settlement ON settlements(payment_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_provider_intent ON ledger_entries(stripe_payment_intent_id)
+    WHERE stripe_payment_intent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_pending_dispatch ON outbox_events(next_attempt_at, created_at)
+    WHERE status='pending';
+CREATE INDEX IF NOT EXISTS idx_reserved_funds ON ledger_entries(sender_id) INCLUDE (amount)
+    WHERE type='payment' AND metadata->>'flow'='v2'
+      AND status IN ('pending','approved','processing','completed');

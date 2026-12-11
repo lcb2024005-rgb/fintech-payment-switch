@@ -1,3 +1,5 @@
+process.env.STRIPE_SECRET_KEY = 'sk_test_offline';
+process.env.PAYMENT_PROVIDER = 'stripe-test';
 // =============================================================================
 // Payment Controller Unit Tests
 // =============================================================================
@@ -19,36 +21,21 @@ jest.mock('../../src/services/paymentService', () => ({
   createPaymentIntent: jest.fn(),
 }));
 
-jest.mock('../../src/services/fraudStream', () => ({
-  publishTransaction: jest.fn().mockResolvedValue('stream-id-123'),
-}));
-
-jest.mock('../../src/utils/logger', () => ({
-  info: jest.fn(),
-  warn: jest.fn(),
-  error: jest.fn(),
-  debug: jest.fn(),
-}));
-
-jest.mock('uuid', () => ({
-  v4: jest.fn().mockReturnValue('mock-payment-uuid'),
-}));
-
 const { createPayment, getPayment, listPayments } = require('../../src/controllers/paymentController');
 const { createPaymentIntent } = require('../../src/services/paymentService');
 const { query } = require('../../src/config/database');
-const { publishTransaction } = require('../../src/services/fraudStream');
 
 describe('Payment Controller', () => {
   let req, res, next;
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockClient.query.mockReset();
 
     req = {
-      user: { id: 'sender-uuid' },
+      user: { id: 'aaaa0000-0000-4000-b000-000000000001' },
       body: {
-        recipientId: 'recipient-uuid',
+        recipientId: 'bbbb0000-0000-4000-b000-000000000002',
         amount: 100.50,
         currency: 'USD',
         description: 'Test payment',
@@ -68,142 +55,77 @@ describe('Payment Controller', () => {
   });
 
   describe('createPayment', () => {
-    test('rejects payment with missing recipientId', async () => {
-      req.body.recipientId = undefined;
+    function mockQueries(wallets = 2, sufficient = true) {
+      mockClient.query.mockImplementation(async sql => {
+        if (sql.startsWith('INSERT INTO idempotency_keys')) return { rowCount: 1 };
+        if (sql.startsWith('SELECT 1 FROM idempotency_keys')) return { rowCount: 0 };
+        if (sql.includes('FOR UPDATE')) return { rowCount: wallets, rows: [{ currency: 'USD' }] };
+        if (sql.includes('AS sufficient')) return { rows: [{ sufficient }] };
+        if (sql.includes('INSERT INTO ledger_entries')) return { rows: [{ created_at: new Date() }] };
+        return { rows: [] };
+      });
+    }
 
-      await createPayment(req, res, next);
-
-      expect(res.status).toHaveBeenCalledWith(400);
-      expect(res.json).toHaveBeenCalledWith(
-        expect.objectContaining({ error: 'Validation Error' })
-      );
-    });
-
-    test('rejects payment with zero amount', async () => {
-      req.body.amount = 0;
-
-      await createPayment(req, res, next);
-
-      expect(res.status).toHaveBeenCalledWith(400);
-    });
-
-    test('rejects negative amount', async () => {
-      req.body.amount = -50;
-
-      await createPayment(req, res, next);
-
-      expect(res.status).toHaveBeenCalledWith(400);
-    });
-
-    test('rejects self-payment', async () => {
-      req.body.recipientId = 'sender-uuid'; // Same as req.user.id
-
-      await createPayment(req, res, next);
-
-      expect(res.status).toHaveBeenCalledWith(400);
-      expect(res.json).toHaveBeenCalledWith(
-        expect.objectContaining({ message: expect.stringContaining('yourself') })
-      );
-    });
-
-    test('rejects payment when sender wallet not found', async () => {
-      mockClient.query
-        .mockResolvedValueOnce(undefined) // BEGIN
-        .mockResolvedValueOnce({ rows: [] }); // Sender wallet SELECT ... FOR UPDATE
-
-      await createPayment(req, res, next);
-
-      expect(res.status).toHaveBeenCalledWith(404);
-      // Verify ROLLBACK was called
-      expect(mockClient.query).toHaveBeenCalledWith('ROLLBACK');
-    });
-
-    test('rejects payment with insufficient balance', async () => {
-      mockClient.query
-        .mockResolvedValueOnce(undefined) // BEGIN
-        .mockResolvedValueOnce({
-          rows: [{ id: 'wallet-1', balance: '50.00' }], // Insufficient
-        });
-
-      await createPayment(req, res, next);
-
-      expect(res.status).toHaveBeenCalledWith(422);
-      expect(res.json).toHaveBeenCalledWith(
-        expect.objectContaining({ error: 'Insufficient Funds' })
-      );
-      expect(mockClient.query).toHaveBeenCalledWith('ROLLBACK');
-    });
-
-    test('processes successful payment with atomic transaction', async () => {
-      // Mock the full transaction flow
-      mockClient.query
-        .mockResolvedValueOnce(undefined) // BEGIN
-        .mockResolvedValueOnce({
-          rows: [{ id: 'wallet-1', balance: '10000.00' }], // Sender wallet
-        })
-        .mockResolvedValueOnce({
-          rows: [{ id: 'wallet-2', balance: '5000.00' }], // Recipient wallet
-        })
-        .mockResolvedValueOnce(undefined) // Deduct sender
-        .mockResolvedValueOnce(undefined) // Credit recipient
-        .mockResolvedValueOnce({
-          rows: [{ // Ledger entry
-            payment_id: 'mock-payment-uuid',
-            created_at: new Date().toISOString(),
-          }],
-        })
-        .mockResolvedValueOnce(undefined) // Update stripe ID
-        .mockResolvedValueOnce(undefined); // COMMIT
-
-      createPaymentIntent.mockResolvedValue({
-        id: 'pi_test_123',
-        status: 'succeeded',
-        amount: 10050,
+    test.each([{recipientId: undefined}, {amount:0}, {amount:-1}, {amount:'2.005'},
+      {amount:'1abc'}, {currency:'INR'}, {amount:0.49}, {description:42}])(
+      'rejects invalid fields %j before taking a connection', async patch => {
+        Object.assign(req.body,patch);
+        await createPayment(req,res,next);
+        expect(res.status).toHaveBeenCalledWith(400);
+        expect(mockClient.query).not.toHaveBeenCalled();
       });
 
-      await createPayment(req, res, next);
-
-      expect(res.status).toHaveBeenCalledWith(201);
-      expect(res.json).toHaveBeenCalledWith(
-        expect.objectContaining({
-          message: 'Payment processed successfully',
-          payment: expect.objectContaining({
-            id: 'mock-payment-uuid',
-            amount: 100.50,
-            status: 'completed',
-            stripePaymentIntentId: 'pi_test_123',
-          }),
-        })
-      );
-
-      // Verify atomic transaction lifecycle
-      expect(mockClient.query).toHaveBeenCalledWith('BEGIN');
-      expect(mockClient.query).toHaveBeenCalledWith('COMMIT');
-
-      // Verify outbox event was inserted (transactional outbox pattern)
-      expect(mockClient.query).toHaveBeenCalledWith(
-        expect.stringContaining('INSERT INTO outbox_events'),
-        expect.arrayContaining(['fraud_check'])
-      );
-
-      // Verify client was released
-      expect(mockClient.release).toHaveBeenCalled();
+    test('rejects case-insensitive self transfers', async () => {
+      req.body.recipientId = req.user.id.toUpperCase();
+      await createPayment(req,res,next);
+      expect(res.status).toHaveBeenCalledWith(400);
     });
 
-    test('rolls back on unhandled error and releases client', async () => {
-      mockClient.query.mockRejectedValueOnce(new Error('DB connection lost'));
+    test.each([[1,true,404],[2,false,422]])('checks wallet count %s and funds %s', async (count, funds, code) => {
+      mockQueries(count,funds);
+      await createPayment(req,res,next);
+      expect(res.status).toHaveBeenCalledWith(code);
+      expect(mockClient.query).toHaveBeenLastCalledWith('ROLLBACK');
+      expect(mockClient.release).toHaveBeenCalledTimes(1);
+    });
+
+    test('commits pending entry, outbox and response, without charging or posting', async () => {
+      mockQueries();
+      await createPayment(req,res,next);
+      expect(res.status).toHaveBeenCalledWith(201);
+      expect(res.json).toHaveBeenCalledWith(expect.objectContaining({
+        payment: expect.objectContaining({ status:'pending', amount:100.5 }),
+      }));
+      const statements = mockClient.query.mock.calls.map(([sql])=>sql).join(' ');
+      expect(statements).toMatch(/INSERT INTO ledger_entries.*INSERT INTO outbox_events.*UPDATE idempotency_keys.*COMMIT/s);
+      expect(statements).not.toContain('UPDATE wallets');
+      expect(createPaymentIntent).not.toHaveBeenCalled();
+      expect(mockClient.release).toHaveBeenCalledTimes(1);
+    });
+
+    test.each([false, true])('forwards the original failure and releases the client (rollback fails: %s)', async (rollbackFails) => {
+      const original = new Error('DB connection lost');
+      mockClient.query.mockRejectedValueOnce(original);
+      // pg.query always returns a promise, including on the cleanup path.
+      if (rollbackFails) {
+        mockClient.query.mockRejectedValueOnce(new Error('Rollback unavailable'));
+      } else {
+        mockClient.query.mockResolvedValueOnce({ command: 'ROLLBACK' });
+      }
 
       await createPayment(req, res, next);
 
-      expect(mockClient.query).toHaveBeenCalledWith('ROLLBACK');
-      expect(mockClient.release).toHaveBeenCalled();
-      expect(next).toHaveBeenCalledWith(expect.any(Error));
+      expect(mockClient.query.mock.calls).toEqual([['BEGIN'], ['ROLLBACK']]);
+      expect(mockClient.release).toHaveBeenCalledTimes(1);
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(next.mock.calls[0][0]).toBe(original);
+      expect(res.json).not.toHaveBeenCalled();
     });
   });
 
   describe('getPayment', () => {
     test('returns 404 for non-existent payment', async () => {
-      req.params = { id: 'nonexistent-uuid' };
+      req.params = { id: 'cccc0000-0000-4000-b000-000000000003' };
       query.mockResolvedValue({ rows: [] });
 
       await getPayment(req, res, next);
@@ -212,12 +134,12 @@ describe('Payment Controller', () => {
     });
 
     test('returns payment details for valid ID', async () => {
-      req.params = { id: 'valid-uuid' };
+      req.params = { id: 'dddd0000-0000-4000-b000-000000000004' };
       query.mockResolvedValue({
         rows: [{
-          payment_id: 'valid-uuid',
-          sender_id: 'sender-uuid',
-          recipient_id: 'recipient-uuid',
+          payment_id: 'dddd0000-0000-4000-b000-000000000004',
+          sender_id: 'aaaa0000-0000-4000-b000-000000000001',
+          recipient_id: 'bbbb0000-0000-4000-b000-000000000002',
           amount: '250.00',
           currency: 'USD',
           type: 'payment',
@@ -234,7 +156,7 @@ describe('Payment Controller', () => {
       expect(res.json).toHaveBeenCalledWith(
         expect.objectContaining({
           payment: expect.objectContaining({
-            id: 'valid-uuid',
+            id: 'dddd0000-0000-4000-b000-000000000004',
             amount: 250.00,
             status: 'completed',
           }),
@@ -250,7 +172,7 @@ describe('Payment Controller', () => {
         rows: [
           {
             payment_id: 'pay-1',
-            sender_id: 'sender-uuid',
+            sender_id: 'aaaa0000-0000-4000-b000-000000000001',
             recipient_id: 'r-1',
             amount: '100.00',
             currency: 'USD',

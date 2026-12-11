@@ -50,7 +50,7 @@ const errorHandler = (err, req, res, _next) => {
   }
 
   // Include error code if available
-  if (err.code) {
+  if (err.code && !isServerError) {
     response.code = err.code;
   }
 

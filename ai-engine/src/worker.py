@@ -8,12 +8,13 @@
 import asyncio
 import logging
 import socket
+import os
 import redis.asyncio as aioredis
 from typing import Optional
 from .config import settings
-from .schemas.transaction import TransactionInput
+from uuid import UUID
 from .services.scorer import score_transaction
-from .services.db import update_transaction_status, init_pool as init_db_pool, close_pool as close_db_pool
+from .services.db import pending_payment, update_transaction_status, init_pool as init_db_pool, close_pool as close_db_pool
 
 logger = logging.getLogger(__name__)
 
@@ -27,12 +28,14 @@ class FraudStreamWorker:
     def __init__(self):
         self.stream_name = settings.fraud_stream_name
         self.group_name = settings.fraud_consumer_group
-        self.consumer_name = settings.consumer_name or f"ai-worker-{socket.gethostname()}"
+        self.consumer_name = settings.consumer_name or f"ai-worker-{socket.gethostname()}-{os.getpid()}"
         self.redis: Optional[aioredis.Redis] = None
         self._running = False
 
     async def connect(self):
         """Initialize Redis connection and ensure consumer group exists."""
+        if self.redis is not None:
+            await self.redis.aclose()
         self.redis = aioredis.from_url(
             settings.redis_url,
             decode_responses=True,
@@ -60,15 +63,17 @@ class FraudStreamWorker:
 
     async def start(self):
         """Start the consumer loop."""
-        await self.connect()
+        while True:
+            try:
+                await self.connect()
+                break
+            except aioredis.ConnectionError:
+                logger.warning("Waiting for Redis before starting the worker")
+                await asyncio.sleep(2)
 
         # Initialize Postgres connection pool for write-back
-        try:
-            await init_db_pool()
-            logger.info("✅ Postgres connection pool ready for worker write-back")
-        except Exception as e:
-            logger.error("Failed to initialize Postgres pool: %s — write-back disabled", str(e))
-
+        await init_db_pool()
+        cursor = "0-0"
         self._running = True
 
         logger.info(
@@ -80,7 +85,11 @@ class FraudStreamWorker:
 
         while self._running:
             try:
-                # Read new messages from the stream (block for 5 seconds if no messages)
+                claimed = await self.redis.xautoclaim(
+                    self.stream_name, self.group_name, self.consumer_name, 60000, cursor, count=10)
+                cursor = claimed[0]
+                for message_id, fields in claimed[1]:
+                    await self._process_message(message_id, fields)
                 messages = await self.redis.xreadgroup(
                     groupname=self.group_name,
                     consumername=self.consumer_name,
@@ -92,14 +101,20 @@ class FraudStreamWorker:
                 if not messages:
                     continue
 
-                for stream_name, stream_messages in messages:
+                for _, stream_messages in messages:
                     for message_id, fields in stream_messages:
                         await self._process_message(message_id, fields)
 
+            except aioredis.ResponseError as e:
+                if "NOGROUP" in str(e):
+                    await self.connect()
+                else:
+                    logger.error("Redis error: %s", e)
+                    await asyncio.sleep(1)
             except aioredis.ConnectionError as e:
                 logger.error("Redis connection lost: %s — retrying in 5s", str(e))
                 await asyncio.sleep(5)
-                await self.connect()
+                # redis-py reconnects on the next command. NOGROUP is handled above.
 
             except Exception as e:
                 logger.error("Worker error: %s", str(e), exc_info=True)
@@ -108,86 +123,35 @@ class FraudStreamWorker:
     async def _process_message(self, message_id: str, fields: dict):
         """Process a single transaction message from the stream."""
         try:
-            logger.debug("Processing message %s: %s", message_id, fields)
-
-            # Parse transaction metadata from stream fields
-            transaction = TransactionInput(
-                payment_id=fields.get("payment_id", "unknown"),
-                user_id=fields.get("user_id", "unknown"),
-                amount=float(fields.get("amount", 0)),
-                currency=fields.get("currency", "USD"),
-                ip=fields.get("ip", "unknown"),
-                recipient_id=fields.get("recipient_id") or None,
-                timestamp=float(fields.get("timestamp", 0)) or None,
-            )
-
-            # Score the transaction
-            result = await score_transaction(transaction)
-
-            logger.info(
-                "Scored message %s — Payment: %s | Score: %.4f | Fraudulent: %s",
-                message_id,
-                result.payment_id,
-                result.score,
-                result.is_fraudulent,
-            )
-
-            # ── Update transaction status in Postgres ─────────────────────
-            status = "blocked" if result.is_fraudulent else "approved"
-            await update_transaction_status(
-                payment_id=result.payment_id,
-                status=status,
-                fraud_score=result.score,
-            )
-
-            # ── Publish approved transactions to ledger settlement stream ─
-            if status == "approved":
-                try:
-                    await self.redis.xadd(
-                        settings.ledger_stream_name,
-                        {
-                            "payment_id": result.payment_id,
-                            "sender_id": transaction.user_id,
-                            "recipient_id": transaction.recipient_id or "",
-                            "amount": str(transaction.amount),
-                            "currency": transaction.currency,
-                            "fraud_score": str(result.score),
-                        },
-                    )
-                    logger.info(
-                        "Published settlement message for payment %s to %s",
-                        result.payment_id,
-                        settings.ledger_stream_name,
-                    )
-                except Exception as e:
-                    logger.error(
-                        "Failed to publish settlement for payment %s: %s",
-                        result.payment_id,
-                        str(e),
-                    )
-
-            # Acknowledge the message (removes from Pending Entries List)
+            payment_id = str(UUID(fields["payment_id"]))
+            transaction = await pending_payment(payment_id)
+            if transaction is not None:
+                result = await score_transaction(transaction)
+                status = "blocked" if result.is_fraudulent else "approved"
+                changed = await update_transaction_status(payment_id, status, result.score)
+                if settings.auto_block_ip and changed and status == "blocked" and transaction.ip != "unknown":
+                    await self.redis.set(f"block:ip:{transaction.ip}", "1", ex=settings.block_ttl)
             await self.redis.xack(self.stream_name, self.group_name, message_id)
+            await self.redis.xdel(self.stream_name, message_id)
 
             # Clear any retry counter on success
-            await self.redis.delete(f"retry:{message_id}")
+            await self.redis.delete(f"retry:{self.stream_name}:{message_id}")
 
         except Exception as e:
             # ── Dead-Letter Queue: retry tracking ─────────────────────────
-            retry_key = f"retry:{message_id}"
+            retry_key = f"retry:{self.stream_name}:{message_id}"
             retry_count = await self.redis.incr(retry_key)
             await self.redis.expire(retry_key, 3600)  # 1 hour TTL
 
             if retry_count > settings.max_retries:
                 # Poison message — push to DLQ with payload + error trace
-                import traceback
 
                 dlq_payload = {
                     "original_message_id": message_id,
                     "error": str(e),
-                    "traceback": traceback.format_exc(),
+
                     "retry_count": str(retry_count),
-                    **{k: str(v) for k, v in fields.items()},
+                    "payment_id": str(fields.get("payment_id", "")),
                 }
 
                 try:
@@ -204,9 +168,11 @@ class FraudStreamWorker:
                         message_id,
                         str(dlq_err),
                     )
+                    return
 
                 # ACK the poison message from the primary stream
                 await self.redis.xack(self.stream_name, self.group_name, message_id)
+                await self.redis.xdel(self.stream_name, message_id)
                 await self.redis.delete(retry_key)
             else:
                 logger.warning(
@@ -222,7 +188,7 @@ class FraudStreamWorker:
         """Stop the consumer loop and close connections."""
         self._running = False
         if self.redis:
-            await self.redis.close()
+            await self.redis.aclose()
         await close_db_pool()
         logger.info("Fraud stream worker stopped")
 

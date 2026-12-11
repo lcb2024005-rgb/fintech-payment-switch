@@ -1,14 +1,4 @@
-// =============================================================================
-// Double-Entry Settlement Engine
-// =============================================================================
-// Executes atomic Postgres transactions that debit the sender's wallet,
-// credit the recipient's wallet, insert an immutable settlement record,
-// and update the ledger entry status to 'settled'.
-//
-// Every settlement is wrapped in a serializable transaction with row-level
-// locking (SELECT ... FOR UPDATE) to prevent race conditions.
-// =============================================================================
-
+// Only this service can post a v2 payment. Stream fields are untrusted hints.
 const { Pool } = require('pg');
 const config = require('./config');
 const logger = require('./logger');
@@ -29,157 +19,48 @@ pool.on('error', (err) => {
   logger.error('Unexpected PostgreSQL pool error', { error: err.message });
 });
 
-/**
- * Execute a double-entry settlement for an approved transaction.
- *
- * Performs the following atomic operations:
- * 1. Lock sender wallet (SELECT ... FOR UPDATE)
- * 2. Lock recipient wallet (SELECT ... FOR UPDATE)
- * 3. Validate sufficient sender balance
- * 4. Debit sender: balance -= amount
- * 5. Credit recipient: balance += amount
- * 6. Insert immutable settlement record
- * 7. Update ledger_entries status to 'settled'
- *
- * @param {Object} message - Settlement message from Redis stream
- * @param {string} message.payment_id - Payment UUID
- * @param {string} message.sender_id - Sender user UUID
- * @param {string} message.recipient_id - Recipient user UUID
- * @param {string} message.amount - Transaction amount (string from Redis)
- * @param {string} message.currency - Currency code
- * @param {string} message.fraud_score - Fraud score (string from Redis)
- * @returns {Promise<boolean>} true if settled successfully
- */
-const settle = async (message) => {
-  const {
-    payment_id: paymentId,
-    sender_id: senderId,
-    recipient_id: recipientId,
-    amount: amountStr,
-    currency,
-    fraud_score: fraudScoreStr,
-  } = message;
-
-  const amount = parseFloat(amountStr);
-  const fraudScore = parseFloat(fraudScoreStr) || null;
-
-  if (!paymentId || !senderId || !recipientId || isNaN(amount) || amount <= 0) {
-    logger.error('Invalid settlement message — missing required fields', {
-      paymentId, senderId, recipientId, amount,
-    });
+async function settle({ payment_id: id }) {
+  if (typeof id !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id)) {
     return false;
   }
-
   const client = await pool.connect();
-
   try {
-    // ── BEGIN Atomic Transaction ─────────────────────────────────────────
     await client.query('BEGIN');
-
-    // Check if already settled (idempotency guard)
-    const existing = await client.query(
-      'SELECT id FROM settlements WHERE payment_id = $1',
-      [paymentId]
-    );
-
-    if (existing.rows.length > 0) {
+    const { rows: [entry] } = await client.query(
+      `SELECT * FROM ledger_entries WHERE payment_id=$1 AND type='payment'
+       AND metadata->>'flow'='v2' FOR UPDATE`, [id]);
+    if (!entry || entry.status !== 'completed') {
+      // Unknown, legacy and out-of-order notifications cannot authorize a transfer.
+      // A legitimate transition to completed always creates its own durable event.
       await client.query('ROLLBACK');
-      logger.warn('Settlement already exists for payment %s — skipping (idempotent)', paymentId);
-      return true; // Already settled, ACK the message
+      if (entry?.status !== 'settled') logger.warn('Ignoring unauthorized settlement', { id });
+      return true;
     }
-
-    // ── Lock sender wallet ──────────────────────────────────────────────
-    const senderWallet = await client.query(
-      'SELECT id, balance FROM wallets WHERE user_id = $1 FOR UPDATE',
-      [senderId]
-    );
-
-    if (senderWallet.rows.length === 0) {
-      await client.query('ROLLBACK');
-      logger.error('Sender wallet not found for settlement', { paymentId, senderId });
-      return false;
-    }
-
-    const senderBalance = parseFloat(senderWallet.rows[0].balance);
-
-    // ── Lock recipient wallet ───────────────────────────────────────────
-    const recipientWallet = await client.query(
-      'SELECT id, balance FROM wallets WHERE user_id = $1 FOR UPDATE',
-      [recipientId]
-    );
-
-    if (recipientWallet.rows.length === 0) {
-      await client.query('ROLLBACK');
-      logger.error('Recipient wallet not found for settlement', { paymentId, recipientId });
-      return false;
-    }
-
-    // ── Validate sufficient balance ─────────────────────────────────────
-    if (senderBalance < amount) {
-      await client.query('ROLLBACK');
-      logger.error('Insufficient sender balance for settlement', {
-        paymentId,
-        senderId,
-        senderBalance,
-        amount,
-      });
-      return false;
-    }
-
-    // ── DEBIT sender ────────────────────────────────────────────────────
+    const { sender_id: sender, recipient_id: recipient, amount, currency, fraud_score: score } = entry;
+    if (!entry.stripe_payment_intent_id || score == null || !sender || !recipient ||
+        sender === recipient || currency !== 'USD') throw Error('Missing settlement evidence');
+    const wallets = await client.query(
+      `SELECT user_id FROM wallets WHERE user_id IN ($1,$2) AND currency=$3
+       ORDER BY user_id FOR UPDATE`, [sender, recipient, currency]);
+    if (wallets.rowCount !== 2) throw Error('Missing or incompatible wallets');
     await client.query(
-      'UPDATE wallets SET balance = balance - $1, updated_at = NOW() WHERE user_id = $2',
-      [amount, senderId]
-    );
-
-    // ── CREDIT recipient ────────────────────────────────────────────────
-    await client.query(
-      'UPDATE wallets SET balance = balance + $1, updated_at = NOW() WHERE user_id = $2',
-      [amount, recipientId]
-    );
-
-    // ── Insert settlement record ────────────────────────────────────────
-    await client.query(
-      `INSERT INTO settlements (payment_id, sender_id, recipient_id, amount, currency, fraud_score)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
-      [paymentId, senderId, recipientId, amount, currency || 'USD', fraudScore]
-    );
-
-    // ── Update ledger entry status ──────────────────────────────────────
-    await client.query(
-      'UPDATE ledger_entries SET status = $1 WHERE payment_id = $2',
-      ['settled', paymentId]
-    );
-
-    // ── COMMIT ──────────────────────────────────────────────────────────
+      `INSERT INTO settlements(payment_id,sender_id,recipient_id,amount,currency,fraud_score)
+       VALUES ($1,$2,$3,$4,$5,$6)`, [id, sender, recipient, amount, currency, score]);
+    // A nonnegative check constraint makes insufficient funds roll back the entire posting.
+    await client.query('UPDATE wallets SET balance=balance-$1 WHERE user_id=$2', [amount, sender]);
+    await client.query('UPDATE wallets SET balance=balance+$1 WHERE user_id=$2', [amount, recipient]);
+    await client.query("UPDATE ledger_entries SET status='settled' WHERE payment_id=$1", [id]);
     await client.query('COMMIT');
-
-    logger.info('Settlement completed', {
-      paymentId,
-      senderId,
-      recipientId,
-      amount,
-      currency: currency || 'USD',
-      fraudScore,
-    });
-
     return true;
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
-    logger.error('Settlement transaction failed, rolled back', {
-      paymentId,
-      error: err.message,
-    });
+    logger.error('Settlement rolled back', { id, error: err.message });
     return false;
   } finally {
     client.release();
   }
-};
+}
 
-/**
- * Check database connectivity.
- * @returns {Promise<boolean>}
- */
 const healthCheck = async () => {
   try {
     await pool.query('SELECT 1');

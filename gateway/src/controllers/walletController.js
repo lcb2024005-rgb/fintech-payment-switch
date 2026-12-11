@@ -1,24 +1,17 @@
-// =============================================================================
-// Wallet Controller
-// =============================================================================
-// Handles wallet balance queries and top-up operations.
-// =============================================================================
+const { randomUUID } = require('node:crypto');
+const { query } = require('../config/database');
+const { transact } = require('../middleware/idempotency');
+const { validId, cents, decimal, available } = require('../utils/money');
+const config = require('../config');
 
-const { getClient, query } = require('../config/database');
-const { v4: uuidv4 } = require('uuid');
-const logger = require('../utils/logger');
-
-/**
- * GET /api/v1/wallets/:id
- * Get wallet balance for the authenticated user.
- */
 const getBalance = async (req, res, next) => {
   try {
     const userId = req.user.id;
     const walletId = req.params.id;
+    if (!validId(walletId)) return res.status(400).json({ error: 'Invalid wallet ID' });
 
     const result = await query(
-      'SELECT id, user_id, balance, currency, updated_at FROM wallets WHERE (id = $1 OR user_id = $1) AND user_id = $2',
+      `SELECT id, user_id, balance, currency, updated_at, ${available} AS available FROM wallets w WHERE (id = $1 OR user_id = $1) AND user_id = $2`,
       [walletId, userId]
     );
 
@@ -35,7 +28,8 @@ const getBalance = async (req, res, next) => {
       wallet: {
         id: wallet.id,
         userId: wallet.user_id,
-        balance: parseFloat(wallet.balance),
+        balance: Number(wallet.balance),
+        availableBalance: Number(wallet.available),
         currency: wallet.currency,
         updatedAt: wallet.updated_at,
       },
@@ -45,94 +39,39 @@ const getBalance = async (req, res, next) => {
   }
 };
 
-/**
- * POST /api/v1/wallets/:id/topup
- * Add funds to the authenticated user's wallet.
- * Wraps in an atomic transaction with a ledger entry.
- */
-const topUp = async (req, res, next) => {
-  const client = await getClient();
-  const paymentId = uuidv4();
-
-  try {
-    const userId = req.user.id;
-    const walletId = req.params.id;
-    const { amount } = req.body;
-
-    // Validate amount
-    const topUpAmount = parseFloat(amount);
-    if (isNaN(topUpAmount) || topUpAmount <= 0) {
-      return res.status(400).json({
-        error: 'Validation Error',
-        message: 'Amount must be a positive number.',
-      });
-    }
-
-    if (topUpAmount > 100000) {
-      return res.status(400).json({
-        error: 'Validation Error',
-        message: 'Maximum top-up amount is $100,000.',
-      });
-    }
-
-    // ── BEGIN Atomic Transaction ─────────────────────────────────────────
-    await client.query('BEGIN');
-
-    // Verify wallet belongs to user and lock it
-    const walletResult = await client.query(
-      'SELECT id, user_id, balance FROM wallets WHERE (id = $1 OR user_id = $1) AND user_id = $2 FOR UPDATE',
-      [walletId, userId]
-    );
-
-    if (walletResult.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({
-        error: 'Not Found',
-        message: 'Wallet not found or access denied.',
-      });
-    }
-
-    // Credit the wallet
-    const updateResult = await client.query(
-      'UPDATE wallets SET balance = balance + $1, updated_at = NOW() WHERE user_id = $2 RETURNING balance',
-      [topUpAmount, userId]
-    );
-
-    // Create ledger entry for the top-up
-    await client.query(
-      `INSERT INTO ledger_entries 
-        (payment_id, recipient_id, amount, currency, type, status, idempotency_key, description)
-       VALUES ($1, $2, $3, 'USD', 'topup', 'completed', $4, 'Wallet top-up')`,
-      [paymentId, userId, topUpAmount, req.idempotencyKey || null]
-    );
-
-    // ── COMMIT ───────────────────────────────────────────────────────────
-    await client.query('COMMIT');
-
-    const newBalance = parseFloat(updateResult.rows[0].balance);
-
-    logger.info('Wallet topped up', {
-      userId,
-      amount: topUpAmount,
-      newBalance,
-    });
-
-    res.json({
-      message: 'Wallet topped up successfully',
-      wallet: {
-        userId,
-        amountAdded: topUpAmount,
-        newBalance,
-        currency: 'USD',
-      },
-    });
-  } catch (err) {
-    await client.query('ROLLBACK').catch(() => {});
-    logger.error('Wallet top-up failed', { error: err.message });
-    next(err);
-  } finally {
-    client.release();
+async function topUp(req, res, next) {
+  if (!['development', 'test'].includes(config.env)) {
+    return res.status(403).json({ error: 'Simulated top-ups are disabled' });
   }
-};
+  const units = cents(req.body?.amount);
+  const walletId = req.params.id;
+  const userId = req.user.id;
+  if (!validId(walletId) || !units || units > 10000000 || (req.body.currency ?? 'USD') !== 'USD') {
+    return res.status(400).json({ error: 'Invalid wallet or USD top-up (maximum $100,000)' });
+  }
+  // A wallet can be addressed by its user ID or wallet ID. Both aliases share a key.
+  if (walletId.toLowerCase() !== userId) {
+    try {
+      const owned = await query('SELECT 1 FROM wallets WHERE id=$1 AND user_id=$2', [walletId, userId]);
+      if (!owned.rowCount) return res.status(404).json({ error: 'Wallet not found' });
+    } catch (err) {
+      return next(err);
+    }
+  }
+  return transact(req, res, next, 'topup', async (client, key) => {
+    const updated = await client.query(
+      `UPDATE wallets SET balance=balance+$1 WHERE (id=$2 OR user_id=$2) AND user_id=$3
+       AND currency='USD' RETURNING balance`, [decimal(units), walletId, userId]);
+    if (!updated.rowCount) return { status: 404, body: { error: 'Wallet not found' } };
+    await client.query(
+      `INSERT INTO ledger_entries(payment_id,recipient_id,amount,currency,type,status,idempotency_key,description)
+       VALUES ($1,$2,$3,'USD','topup','completed',$4,'Simulated wallet top-up')`,
+      [randomUUID(), userId, decimal(units), key]);
+    return { status: 200, body: {
+      message: 'Wallet topped up successfully',
+      wallet: { userId, amountAdded: units / 100, newBalance: Number(updated.rows[0].balance), currency: 'USD' },
+    } };
+  });
+}
 
 module.exports = { getBalance, topUp };

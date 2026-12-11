@@ -1,8 +1,7 @@
 # =============================================================================
 # Fraud Scoring Service
 # =============================================================================
-# Scores transactions using the hybrid ML model and writes IP blocking
-# rules to Redis when fraud probability exceeds the threshold.
+# Read-only rule or model inference. Only the authenticated pipeline may block IPs.
 # =============================================================================
 
 import logging
@@ -31,14 +30,7 @@ async def get_redis() -> aioredis.Redis:
 
 
 async def score_transaction(transaction: TransactionInput) -> FraudScore:
-    """
-    Score a transaction for fraud probability and take automated action.
-
-    If the score exceeds FRAUD_THRESHOLD (default 0.85):
-    - Writes a blocking rule to Redis: SET block:ip:{ip} 1 EX 86400
-    - The Node.js gateway checks this rule on every request
-    """
-    # Run ML model inference
+    """Read-only inference. HTTP callers cannot install IP blocking rules."""
     score = fraud_model.predict(
         amount=transaction.amount,
         ip=transaction.ip,
@@ -46,45 +38,17 @@ async def score_transaction(transaction: TransactionInput) -> FraudScore:
         user_id=transaction.user_id,
     )
 
-    is_fraudulent = score >= settings.fraud_threshold
+    threshold = settings.fraud_threshold if fraud_model.is_loaded else settings.fallback_threshold
+    is_fraudulent = score >= threshold
     action_taken = None
 
-    # ── Automated Threat Mitigation ───────────────────────────────────────
-    if is_fraudulent and transaction.ip and transaction.ip != "unknown":
-        try:
-            redis_client = await get_redis()
-
-            # Write blocking rule directly to Redis
-            block_key = f"block:ip:{transaction.ip}"
-            await redis_client.set(block_key, "1", ex=settings.block_ttl)
-
-            action_taken = "ip_blocked"
-
-            logger.warning(
-                "🚨 FRAUD DETECTED — IP blocked: %s | Score: %.4f | Payment: %s | Amount: $%.2f",
-                transaction.ip,
-                score,
-                transaction.payment_id,
-                transaction.amount,
-            )
-        except Exception as e:
-            logger.error("Failed to write IP blocking rule: %s", str(e))
-            action_taken = "block_failed"
-    elif is_fraudulent:
-        logger.warning(
-            "⚠️ FRAUD DETECTED — No IP to block | Score: %.4f | Payment: %s",
-            score,
-            transaction.payment_id,
-        )
-
-    # Build result
     result = FraudScore(
         payment_id=transaction.payment_id,
         score=round(score, 4),
         is_fraudulent=is_fraudulent,
-        threshold=settings.fraud_threshold,
+        threshold=threshold,
         action_taken=action_taken,
-        model_version=fraud_model.version,
+        model_version=fraud_model.version if fraud_model.is_loaded else "rules-demo-v1",
     )
 
     logger.info(
@@ -102,5 +66,5 @@ async def close_redis():
     """Close the async Redis connection."""
     global _redis_client
     if _redis_client:
-        await _redis_client.close()
+        await _redis_client.aclose()
         _redis_client = None

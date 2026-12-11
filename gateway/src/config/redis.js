@@ -9,7 +9,9 @@ const config = require('./index');
 const logger = require('../utils/logger');
 
 const redis = new Redis(config.redis.url, {
-  maxRetriesPerRequest: 3,
+  maxRetriesPerRequest: 2,
+  connectTimeout: 3000,
+  commandTimeout: 4000,
   retryStrategy(times) {
     const delay = Math.min(times * 200, 5000);
     logger.warn(`Redis reconnecting (attempt ${times}), next retry in ${delay}ms`);

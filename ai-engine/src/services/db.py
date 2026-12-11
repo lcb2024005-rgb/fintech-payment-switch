@@ -41,61 +41,48 @@ async def close_pool() -> None:
         logger.info("PostgreSQL connection pool closed")
 
 
-async def update_transaction_status(
-    payment_id: str,
-    status: str,
-    fraud_score: float,
-) -> bool:
-    """
-    Update a transaction's status and fraud score in the ledger_entries table.
+async def pending_payment(payment_id: str):
+    """Redis carries only an identifier. Score the ledger's canonical inputs."""
+    from ..schemas.transaction import TransactionInput
 
-    Called by the worker after fraud scoring to set status to 'approved' or 'blocked'.
+    async with _pool.connection() as conn:
+        result = await conn.execute(
+            """SELECT sender_id, recipient_id, amount, currency, host(ip_address),
+                      extract(epoch FROM created_at)*1000
+               FROM ledger_entries WHERE payment_id=%s AND type='payment'
+                 AND metadata->>'flow'='v2' AND status='pending'""", (payment_id,))
+        row = await result.fetchone()
+    if not row:
+        return None
+    return TransactionInput(payment_id=payment_id, user_id=str(row[0]),
+                            recipient_id=str(row[1]), amount=float(row[2]),
+                            currency=row[3], ip=row[4] or "unknown", timestamp=float(row[5]))
 
-    Args:
-        payment_id: The payment UUID to update.
-        status: New status ('approved' or 'blocked').
-        fraud_score: The fraud probability score (0.0 - 1.0).
 
-    Returns:
-        True if a row was updated, False otherwise.
-    """
-    if _pool is None:
-        logger.error("Database pool not initialized — cannot update transaction %s", payment_id)
-        return False
+async def update_transaction_status(payment_id: str, status: str, fraud_score: float) -> bool:
+    """Commit a single decision and any follow-up work before acknowledging Redis."""
+    if status not in ("approved", "blocked") or not 0 <= fraud_score <= 1:
+        raise ValueError("Invalid fraud decision")
+    async with _pool.connection() as conn:
+        result = await conn.execute(
+            """UPDATE ledger_entries SET status=%s, fraud_score=%s
+               WHERE payment_id=%s AND type='payment' AND metadata->>'flow'='v2'
+                 AND status='pending' RETURNING payment_id""",
+            (status, round(fraud_score, 3), payment_id))
+        if not await result.fetchone():
+            return False  # concurrent delivery already decided the payment
+        if status == "approved":
+            await conn.execute(
+                """INSERT INTO outbox_events(event_type,payload)
+                   VALUES ('charge', jsonb_build_object('paymentId', %s::text))""",
+                (payment_id,))
+    return True
 
+
+async def healthy() -> bool:
     try:
-        async with _pool.connection() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    """
-                    UPDATE ledger_entries
-                    SET status = %s, fraud_score = %s
-                    WHERE payment_id = %s
-                    """,
-                    (status, round(fraud_score, 4), payment_id),
-                )
-                updated = cur.rowcount > 0
-
-        if updated:
-            logger.info(
-                "Transaction %s updated — status: %s, fraud_score: %.4f",
-                payment_id,
-                status,
-                fraud_score,
-            )
-        else:
-            logger.warning(
-                "Transaction %s not found in ledger — no rows updated",
-                payment_id,
-            )
-
-        return updated
-
-    except Exception as e:
-        logger.error(
-            "Failed to update transaction %s in Postgres: %s",
-            payment_id,
-            str(e),
-            exc_info=True,
-        )
+        async with _pool.connection(timeout=2) as conn:
+            await conn.execute("SELECT 1")
+        return True
+    except Exception:
         return False

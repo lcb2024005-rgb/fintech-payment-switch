@@ -68,6 +68,14 @@ class TestFraudDetectionModel:
         score = self.model._rule_based_score(amount=10000.0, ip="8.8.8.8")
         assert score >= 0.5, f"Expected score >= 0.5 for round $10k, got {score}"
 
+    @pytest.mark.parametrize("amount, expected", [
+        (9999.99, 0.20),
+        (10000.00, 0.55),  # Includes the round-amount bonus.
+        (10000.01, 0.40),
+    ])
+    def test_high_amount_boundary(self, amount, expected):
+        assert self.model._rule_based_score(amount, "8.8.8.8") == pytest.approx(expected)
+
     def test_predict_without_models_uses_fallback(self):
         """Predict uses rule-based fallback when models are not loaded."""
         assert self.model.is_loaded is False

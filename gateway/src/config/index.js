@@ -31,14 +31,10 @@ const config = {
   },
 
   // ── Stripe ─────────────────────────────────────────────────────────────
+  provider: process.env.PAYMENT_PROVIDER || 'stripe-test',
   stripe: {
     secretKey: process.env.STRIPE_SECRET_KEY || 'sk_test_placeholder',
     webhookSecret: process.env.STRIPE_WEBHOOK_SECRET || 'whsec_placeholder',
-  },
-
-  // ── AI Engine ──────────────────────────────────────────────────────────
-  aiEngine: {
-    url: process.env.AI_ENGINE_URL || 'http://localhost:8000',
   },
 
   // ── Rate Limiting ──────────────────────────────────────────────────────
@@ -56,8 +52,18 @@ const config = {
 // ── Validation ─────────────────────────────────────────────────────────────
 const requiredInProduction = ['JWT_SECRET', 'STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET'];
 
+if (!['stripe-test', 'simulated'].includes(config.provider) ||
+    (config.provider === 'simulated' && !['test', 'development'].includes(config.env))) {
+  throw new Error('Select stripe-test or explicitly enable simulated payments in development/test');
+}
+if (!config.stripe.secretKey.startsWith('sk_test_')) {
+  throw new Error('Only Stripe test keys are supported by this simulator');
+}
 if (config.env === 'production') {
-  const missing = requiredInProduction.filter((key) => !process.env[key] || process.env[key].includes('placeholder'));
+  if (config.jwt.secret.length < 32 || /change-me|change-in-production/i.test(config.jwt.secret)) {
+    throw new Error('Use a private, randomly generated JWT_SECRET of at least 32 characters');
+  }
+  const missing = requiredInProduction.filter((key) => !process.env[key] || /placeholder|replace_with/i.test(process.env[key]));
   if (missing.length > 0) {
     throw new Error(`Missing required environment variables for production: ${missing.join(', ')}`);
   }

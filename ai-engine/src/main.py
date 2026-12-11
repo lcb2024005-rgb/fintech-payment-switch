@@ -18,7 +18,7 @@ from .config import settings
 from .model.fraud_model import fraud_model
 from .schemas.transaction import TransactionInput, FraudScore, HealthResponse
 from .services.scorer import score_transaction, get_redis, close_redis
-from .services.db import init_pool as init_db_pool, close_pool as close_db_pool
+from .services.db import healthy
 from .worker import worker
 
 # ── Logging Setup ─────────────────────────────────────────────────────────────
@@ -44,10 +44,6 @@ FRAUD_DETECTIONS = Counter(
     "ai_fraud_detections_total",
     "Total transactions flagged as fraudulent",
 )
-IP_BLOCKS = Counter(
-    "ai_ip_blocks_total",
-    "Total IPs blocked by the AI engine",
-)
 
 # ── Application Startup Time ─────────────────────────────────────────────────
 _start_time = time.time()
@@ -66,42 +62,21 @@ async def lifespan(app: FastAPI):
     logger.info("🚀 Starting AI Fraud Detection Engine...")
 
     # Load ML models
+    fraud_model.model_path = settings.model_path
     model_loaded = fraud_model.load()
     if model_loaded:
         logger.info("✅ ML models loaded successfully")
     else:
         logger.warning("⚠️ ML models not found — using rule-based fallback scoring")
 
-    # Initialize Postgres connection pool
+    _worker_task = asyncio.create_task(worker.start())
     try:
-        await init_db_pool()
-        logger.info("✅ PostgreSQL connection pool initialized")
-    except Exception as e:
-        logger.error("Failed to initialize Postgres pool: %s", str(e))
-
-    # Start Redis Streams consumer worker in background
-    try:
-        _worker_task = asyncio.create_task(worker.start())
-        logger.info("✅ Redis Streams consumer worker started")
-    except Exception as e:
-        logger.error("Failed to start worker: %s", str(e))
-
-    yield
-
-    # Shutdown
-    logger.info("Shutting down AI engine...")
-    await worker.stop()
-    await close_redis()
-    await close_db_pool()
-
-    if _worker_task and not _worker_task.done():
+        yield
+    finally:
         _worker_task.cancel()
-        try:
-            await _worker_task
-        except asyncio.CancelledError:
-            pass
-
-    logger.info("AI engine shutdown complete")
+        await asyncio.gather(_worker_task, return_exceptions=True)
+        await worker.stop()
+        await close_redis()
 
 
 # ── FastAPI App ───────────────────────────────────────────────────────────────
@@ -121,7 +96,7 @@ async def score_endpoint(transaction: TransactionInput):
     Score a transaction for fraud probability.
 
     Returns a score between 0.0 (legitimate) and 1.0 (fraudulent).
-    If score >= threshold (0.85), the source IP is automatically blocked.
+    This preview cannot change payment state or block IP addresses.
     """
     start = time.time()
 
@@ -135,8 +110,6 @@ async def score_endpoint(transaction: TransactionInput):
         if result.is_fraudulent:
             SCORING_REQUESTS.labels(result="fraudulent").inc()
             FRAUD_DETECTIONS.inc()
-            if result.action_taken == "ip_blocked":
-                IP_BLOCKS.inc()
         else:
             SCORING_REQUESTS.labels(result="legitimate").inc()
 
@@ -144,11 +117,11 @@ async def score_endpoint(transaction: TransactionInput):
 
     except Exception as e:
         logger.error("Scoring endpoint error: %s", str(e), exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Scoring failed: {str(e)}")
+        raise HTTPException(status_code=500, detail="Scoring failed")
 
 
 @app.get("/health", response_model=HealthResponse)
-async def health_check():
+async def health_check(response: Response):
     """Check service health, model status, and Redis connectivity."""
     redis_ok = False
     try:
@@ -158,12 +131,18 @@ async def health_check():
     except Exception:
         redis_ok = False
 
-    status = "ok" if fraud_model.is_loaded and redis_ok else "degraded"
+    db_ok = await healthy()
+    worker_ok = bool(_worker_task and not _worker_task.done() and worker._running)
+    if not (db_ok and worker_ok and redis_ok):
+        response.status_code = 503
+    status = "ok" if response.status_code != 503 and fraud_model.is_loaded else "degraded"
 
     return HealthResponse(
         status=status,
         model_loaded=fraud_model.is_loaded,
         redis_connected=redis_ok,
+        database_connected=db_ok,
+        worker_running=worker_ok,
         uptime_seconds=round(time.time() - _start_time, 2),
     )
 

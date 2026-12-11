@@ -29,7 +29,7 @@ const shutdown = async (signal) => {
   logger.info(`${signal} received. Starting graceful shutdown...`);
 
   // Stop outbox dispatcher first (no new publishes)
-  outboxDispatcher.stop();
+  const drained = outboxDispatcher.stop();
 
   // Stop accepting new connections
   server.close(async () => {
@@ -37,6 +37,7 @@ const shutdown = async (signal) => {
 
     try {
       // Close database pool
+      await drained;
       await pool.end();
       logger.info('PostgreSQL pool closed');
 

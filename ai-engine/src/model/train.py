@@ -168,7 +168,6 @@ def train_models(output_dir: str = "./models"):
         eval_metric="logloss",
         random_state=42,
         n_jobs=-1,
-        use_label_encoder=False,
     )
     xgb_model.fit(X_train, y_train)
     print("   ✅ XGBoost trained")

@@ -174,126 +174,22 @@ describe('SQL Injection Guard', () => {
 
 // ── Test: Idempotency Middleware ──────────────────────────────────────────────
 describe('Idempotency Middleware', () => {
-  let idempotency;
-  let mockDbClient;
+  const { idempotency } = require('../../src/middleware/idempotency');
 
-  beforeEach(() => {
-    jest.clearAllMocks();
-    // Reset module cache so database mock is picked up fresh
-    jest.resetModules();
-
-    // Mock the database module for idempotency (Postgres-backed)
-    mockDbClient = {
-      query: jest.fn(),
-      release: jest.fn(),
-    };
-
-    jest.mock('../../src/config/database', () => ({
-      getClient: jest.fn().mockResolvedValue(mockDbClient),
-      query: jest.fn(),
-      pool: { on: jest.fn(), query: jest.fn() },
-    }));
-
-    jest.mock('../../src/utils/logger', () => ({
-      info: jest.fn(),
-      warn: jest.fn(),
-      error: jest.fn(),
-      debug: jest.fn(),
-    }));
-
-    ({ idempotency } = require('../../src/middleware/idempotency'));
-  });
-
-  test('rejects requests without Idempotency-Key header', async () => {
-    const req = { headers: {} };
-    const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
-    const next = jest.fn();
-
-    await idempotency(req, res, next);
-
-    expect(res.status).toHaveBeenCalledWith(400);
-    expect(res.json).toHaveBeenCalledWith(
-      expect.objectContaining({ error: 'Missing Idempotency-Key' })
-    );
-  });
-
-  test('returns cached response for completed duplicate key', async () => {
-    mockDbClient.query.mockResolvedValueOnce({
-      rows: [{
-        key: 'test-key-123',
-        payload_hash: require('crypto').createHash('sha256').update(JSON.stringify({ amount: 100 })).digest('hex'),
-        status: 'completed',
-        response_code: 201,
-        response_body: { message: 'Payment processed', id: 'pay-123' },
-      }],
+  test.each([undefined, '', 'a'.repeat(256), 'v2:reserved', 'key with spaces'])(
+    'rejects missing or invalid key %p', value => {
+      const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
+      const next = jest.fn();
+      idempotency({ headers: { 'idempotency-key': value } }, res, next);
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(next).not.toHaveBeenCalled();
     });
 
-    const req = {
-      headers: { 'idempotency-key': 'test-key-123' },
-      body: { amount: 100 },
-      ip: '10.0.0.1',
-    };
-    const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
+  test('attaches validated key without committing a claim before request validation', () => {
+    const req = { headers: { 'idempotency-key': 'once' } };
     const next = jest.fn();
-
-    await idempotency(req, res, next);
-
-    expect(res.status).toHaveBeenCalledWith(201);
-    expect(res.json).toHaveBeenCalledWith(
-      expect.objectContaining({ message: 'Payment processed' })
-    );
-    expect(next).not.toHaveBeenCalled();
-    expect(mockDbClient.release).toHaveBeenCalled();
-  });
-
-  test('returns 409 for payload mismatch on same key', async () => {
-    mockDbClient.query.mockResolvedValueOnce({
-      rows: [{
-        key: 'test-key-123',
-        payload_hash: 'different-hash-value',
-        status: 'completed',
-        response_code: 201,
-        response_body: {},
-      }],
-    });
-
-    const req = {
-      headers: { 'idempotency-key': 'test-key-123' },
-      body: { amount: 999 },
-      ip: '10.0.0.1',
-    };
-    const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
-    const next = jest.fn();
-
-    await idempotency(req, res, next);
-
-    expect(res.status).toHaveBeenCalledWith(409);
-    expect(mockDbClient.release).toHaveBeenCalled();
-  });
-
-  test('allows new request and attaches key to req', async () => {
-    // No existing key found
-    mockDbClient.query
-      .mockResolvedValueOnce({ rows: [] }) // SELECT returns empty
-      .mockResolvedValueOnce({ rows: [] }); // INSERT succeeds
-
-    const req = {
-      headers: { 'idempotency-key': 'new-key-456' },
-      body: { amount: 50 },
-      ip: '10.0.0.1',
-    };
-    const originalJson = jest.fn();
-    const res = {
-      status: jest.fn().mockReturnThis(),
-      json: originalJson,
-      statusCode: 200,
-    };
-    const next = jest.fn();
-
-    await idempotency(req, res, next);
-
-    expect(next).toHaveBeenCalled();
-    expect(req.idempotencyKey).toBe('new-key-456');
-    expect(mockDbClient.release).toHaveBeenCalled();
+    idempotency(req, {}, next);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(req.idempotencyKey).toEqual('once');
   });
 });

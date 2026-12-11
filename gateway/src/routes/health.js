@@ -3,7 +3,8 @@
 // =============================================================================
 
 const { Router } = require('express');
-const { healthCheck: dbHealthCheck } = require('../config/database');
+const config = require('../config');
+const { healthCheck: dbHealthCheck, query } = require('../config/database');
 const { healthCheck: redisHealthCheck } = require('../config/redis');
 const client = require('prom-client');
 
@@ -24,24 +25,18 @@ const httpRequestDuration = new client.Histogram({
 });
 register.registerMetric(httpRequestDuration);
 
-const paymentCounter = new client.Counter({
-  name: 'payments_processed_total',
-  help: 'Total number of payment transactions processed',
-  labelNames: ['status'],
+// Query the indexed due queue only. Never use account or payment IDs as labels.
+const overdue = new client.Gauge({
+  name: 'payment_outbox_oldest_due_seconds',
+  help: 'Seconds since the earliest dispatch became due',
+  async collect() {
+    const { rows: [row] } = await query(
+      `SELECT COALESCE(EXTRACT(epoch FROM NOW()-MIN(next_attempt_at)),0) AS age
+       FROM outbox_events WHERE status='pending' AND next_attempt_at<=NOW()`);
+    this.set(Number(row.age));
+  },
 });
-register.registerMetric(paymentCounter);
-
-const fraudDetectionCounter = new client.Counter({
-  name: 'fraud_detections_total',
-  help: 'Total transactions flagged as fraudulent',
-});
-register.registerMetric(fraudDetectionCounter);
-
-const blockedIpsGauge = new client.Gauge({
-  name: 'blocked_ips_current',
-  help: 'Current number of blocked IPs',
-});
-register.registerMetric(blockedIpsGauge);
+register.registerMetric(overdue);
 
 // ── Health Check ─────────────────────────────────────────────────────────────
 router.get('/health', async (req, res) => {
@@ -54,6 +49,7 @@ router.get('/health', async (req, res) => {
 
   res.status(allHealthy ? 200 : 503).json({
     status: allHealthy ? 'ok' : 'degraded',
+    provider: config.provider,
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),
     services: {
@@ -64,14 +60,16 @@ router.get('/health', async (req, res) => {
 });
 
 // ── Prometheus Metrics Endpoint ──────────────────────────────────────────────
-router.get('/metrics', async (req, res) => {
-  res.set('Content-Type', register.contentType);
-  res.end(await register.metrics());
+router.get('/metrics', async (req, res, next) => {
+  try {
+    const output = await register.metrics();
+    res.set('Content-Type', register.contentType);
+    res.end(output);
+  } catch (err) {
+    next(err);
+  }
 });
 
 module.exports = router;
 module.exports.httpRequestDuration = httpRequestDuration;
-module.exports.paymentCounter = paymentCounter;
-module.exports.fraudDetectionCounter = fraudDetectionCounter;
-module.exports.blockedIpsGauge = blockedIpsGauge;
 module.exports.metricsRegister = register;

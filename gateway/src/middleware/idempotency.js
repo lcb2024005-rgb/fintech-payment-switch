@@ -1,142 +1,64 @@
-// =============================================================================
-// Idempotency Middleware (Postgres-Backed)
-// =============================================================================
-// Guarantees exactly-once payment execution using a durable Postgres table.
-// Stores the idempotency key alongside a SHA-256 hash of the request payload.
-//
-// Behaviour:
-//   1. Missing Idempotency-Key header → 400
-//   2. Key exists, payload hash matches, status='completed' → return cached response
-//   3. Key exists, payload hash differs → 409 Conflict
-//   4. Key exists, status='processing' → 409 (in-flight duplicate)
-//   5. Key is new → INSERT row, proceed, update with response on completion
-// =============================================================================
-
-const crypto = require('crypto');
+const { createHash } = require('node:crypto');
 const { getClient } = require('../config/database');
-const logger = require('../utils/logger');
 
-/**
- * Compute a deterministic SHA-256 hash of the request body.
- * Ensures that two requests with the same key but different payloads are rejected.
- */
-const hashPayload = (body) => {
-  const normalized = JSON.stringify(body || {});
-  return crypto.createHash('sha256').update(normalized).digest('hex');
-};
+const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-/**
- * Middleware: Enforce Postgres-backed idempotency on payment endpoints.
- */
-const idempotency = async (req, res, next) => {
-  const idempotencyKey = req.headers['idempotency-key'];
-
-  // ── Guard: header required ──────────────────────────────────────────────
-  if (!idempotencyKey) {
-    return res.status(400).json({
-      error: 'Missing Idempotency-Key',
-      message: 'Payment requests require an Idempotency-Key header (UUID v4 recommended).',
-    });
+function idempotency(req, res, next) {
+  const key = req.headers['idempotency-key'];
+  if (!key || !/^[!-~]{1,255}$/.test(key) || key.startsWith('v2:')) {
+    return res.status(400).json({ error: 'Missing or invalid Idempotency-Key' });
   }
+  req.idempotencyKey = key;
+  next();
+}
 
-  const payloadHash = hashPayload(req.body);
+// The unique insert waits for a concurrent owner to commit or roll back. The
+// response and all money-related writes commit together, including on retries.
+async function transact(req, res, next, operation, work) {
   let client;
-
   try {
+    const raw = req.idempotencyKey;
+    const key = 'v2:' + digest([req.user.id, operation, raw]);
+    const hash = digest(Object.entries(req.body).sort(([a], [b]) => a.localeCompare(b)));
     client = await getClient();
-
-    // ── Check for existing key ────────────────────────────────────────────
-    const existing = await client.query(
-      'SELECT key, payload_hash, status, response_code, response_body FROM idempotency_keys WHERE key = $1',
-      [idempotencyKey]
+    await client.query('BEGIN');
+    const claim = await client.query(
+      'INSERT INTO idempotency_keys(key, payload_hash) VALUES ($1,$2) ON CONFLICT DO NOTHING RETURNING key',
+      [key, hash]
     );
-
-    if (existing.rows.length > 0) {
-      const row = existing.rows[0];
-
-      // Payload mismatch → 409 Conflict
-      if (row.payload_hash !== payloadHash) {
-        client.release();
-        logger.warn('Idempotency key reused with different payload', {
-          idempotencyKey,
-          ip: req.ip,
-        });
-        return res.status(409).json({
-          error: 'Conflict',
-          message: 'This Idempotency-Key has already been used with a different request payload.',
-        });
+    if (!claim.rowCount) {
+      const { rows: [stored] } = await client.query(
+        'SELECT * FROM idempotency_keys WHERE key=$1', [key]);
+      await client.query('ROLLBACK');
+      if (stored?.status === 'completed' && stored.payload_hash === hash) {
+        return res.status(stored.response_code).json(stored.response_body);
       }
-
-      // Already completed → return cached response
-      if (row.status === 'completed' && row.response_body) {
-        client.release();
-        logger.info('Idempotent request — returning cached response', {
-          idempotencyKey,
-          ip: req.ip,
-        });
-        return res.status(row.response_code || 200).json(row.response_body);
-      }
-
-      // Still processing → reject concurrent duplicate
-      if (row.status === 'processing') {
-        client.release();
-        logger.warn('Idempotent request — duplicate in-flight', {
-          idempotencyKey,
-          ip: req.ip,
-        });
-        return res.status(409).json({
-          error: 'Conflict',
-          message: 'A request with this Idempotency-Key is currently being processed. Please retry shortly.',
-        });
-      }
+      return res.status(409).json({ error: 'Idempotency key conflict' });
     }
-
-    // ── New key → insert as 'processing' ──────────────────────────────────
-    await client.query(
-      `INSERT INTO idempotency_keys (key, payload_hash, status)
-       VALUES ($1, $2, 'processing')
-       ON CONFLICT (key) DO NOTHING`,
-      [idempotencyKey, payloadHash]
-    );
-
-    client.release();
-
-    // ── Intercept response to persist the result ──────────────────────────
-    const originalJson = res.json.bind(res);
-    res.json = (body) => {
-      // Fire-and-forget: update the idempotency row with the response
-      const updateQuery = `
-        UPDATE idempotency_keys
-        SET status = 'completed', response_code = $1, response_body = $2
-        WHERE key = $3
-      `;
-      // Use the pool directly (client was released)
-      const { query: poolQuery } = require('../config/database');
-      poolQuery(updateQuery, [res.statusCode, JSON.stringify(body), idempotencyKey])
-        .catch((err) => {
-          logger.error('Failed to persist idempotency response', { error: err.message });
-        });
-
-      return originalJson(body);
-    };
-
-    // Attach key to request for downstream use
-    req.idempotencyKey = idempotencyKey;
-
-    next();
+    // Pre-upgrade keys were global. Never replay an unscoped response or redo its transfer.
+    const legacy = await client.query(
+      'SELECT 1 FROM idempotency_keys WHERE key=$1 UNION ALL SELECT 1 FROM ledger_entries WHERE idempotency_key=$1',
+      [raw]);
+    if (legacy.rowCount) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Legacy key requires reconciliation' });
+    }
+    const { status, body } = await work(client, key);
+    if (status >= 400) {
+      await client.query('ROLLBACK');
+    } else {
+      await client.query(
+        `UPDATE idempotency_keys SET status='completed', response_code=$2, response_body=$3,
+           expires_at='infinity' WHERE key=$1`, [key, status, JSON.stringify(body)]);
+      await client.query('COMMIT');
+    }
+    return res.status(status).json(body);
   } catch (err) {
-    if (client) client.release();
-
-    // Mark as failed so retries can proceed
-    const { query: poolQuery } = require('../config/database');
-    poolQuery(
-      "UPDATE idempotency_keys SET status = 'failed' WHERE key = $1",
-      [idempotencyKey]
-    ).catch(() => {});
-
-    logger.error('Idempotency middleware error', { error: err.message });
-    next(err);
+    if (client) await client.query('ROLLBACK').catch(() => {});
+    return next(err);
+  } finally {
+    client?.release();
   }
-};
+}
 
-module.exports = { idempotency };
+module.exports = { idempotency, transact };

@@ -1,367 +1,111 @@
-<div align="center">
+# Fintech Payment Switch
 
-# 🔐 AI-Powered Fintech Payment Gateway
+A backend sandbox for exploring what happens when a payment request, fraud decision, provider callback or settlement message arrives more than once. The API accepts USD transfers between local wallets. You can run the entire flow offline or use Stripe in test mode. Live keys are rejected.
 
-**A distributed, high-concurrency payment processing system with real-time AI fraud detection**
+**Upgrading an existing database?** Read the [migration and incident notes](docs/payment-integrity.md#upgrading-an-existing-database) before you start any new services. Earlier versions could move balances before review and again at settlement.
 
-[![Node.js](https://img.shields.io/badge/Node.js-18+-339933?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
-[![Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org/)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15+-4169E1?style=flat-square&logo=postgresql&logoColor=white)](https://postgresql.org/)
-[![Redis](https://img.shields.io/badge/Redis-7+-DC382D?style=flat-square&logo=redis&logoColor=white)](https://redis.io/)
-[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square&logo=docker&logoColor=white)](https://docker.com/)
-[![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
-
-</div>
-
----
-
-## Overview
-
-A production-grade payment gateway that processes financial transactions synchronously through an ACID-compliant PostgreSQL ledger while offloading real-time fraud detection to an asynchronous Python ML microservice. Designed for horizontal scalability, zero data inconsistency, and autonomous threat mitigation.
-
----
-
-## Architecture
+## Follow a payment
 
 ```mermaid
-graph TB
-    Client["🌐 Client Applications"] --> LB["⚖️ L7 Load Balancer<br/>Nginx / HAProxy"]
-    
-    LB --> GW1["🟢 Node.js Gateway #1"]
-    LB --> GW2["🟢 Node.js Gateway #2"]
-    LB --> GWN["🟢 Node.js Gateway #N"]
-    
-    GW1 & GW2 & GWN --> Redis[("🔴 Redis<br/>Rate Limits · Sessions<br/>Dist Locks · Idempotency")]
-    GW1 & GW2 & GWN --> PG[("🐘 PostgreSQL<br/>Wallets · Ledger<br/>ACID Transactions")]
-    GW1 & GW2 & GWN --> Stripe["💳 Stripe API"]
-    GW1 & GW2 & GWN --> MQ["📨 Message Broker<br/>RabbitMQ / Redis Streams"]
-    
-    MQ --> AI["🤖 Python AI Engine<br/>FastAPI + XGBoost"]
-    AI --> Redis
-    
-    Prometheus["📊 Prometheus"] --> Grafana["📈 Grafana Dashboards"]
-    GW1 & GW2 & GWN & AI --> Prometheus
-
-    style Client fill:#1a1a2e,stroke:#e94560,color:#eee
-    style LB fill:#16213e,stroke:#0f3460,color:#eee
-    style GW1 fill:#0f3460,stroke:#533483,color:#eee
-    style GW2 fill:#0f3460,stroke:#533483,color:#eee
-    style GWN fill:#0f3460,stroke:#533483,color:#eee
-    style Redis fill:#4a0000,stroke:#dc382d,color:#eee
-    style PG fill:#1a1a4e,stroke:#4169e1,color:#eee
-    style Stripe fill:#2d1a4e,stroke:#635bff,color:#eee
-    style MQ fill:#1a3a2e,stroke:#00b894,color:#eee
-    style AI fill:#2d1a1a,stroke:#e17055,color:#eee
-    style Prometheus fill:#1a2a1a,stroke:#e6522c,color:#eee
-    style Grafana fill:#1a2a2a,stroke:#f9a825,color:#eee
+flowchart LR
+  A[Authenticated request] --> B[PostgreSQL reservation and outbox]
+  B --> C[Redis fraud queue]
+  C --> D[Python fraud worker]
+  D -->|blocked| E[Release reservation]
+  D -->|approved| F[Durable charge job]
+  F --> G[Simulator or Stripe test]
+  G -->|declined| E
+  G -->|succeeded| H[Settlement outbox]
+  H --> I[Redis settlement queue]
+  I --> J[Ledger service]
+  J --> K[One atomic debit and credit]
 ```
 
----
+PostgreSQL holds the payment, decision, provider reference and settlement. Redis carries a payment ID. Consumers retrieve the amount and accounts from the database. The ledger service is the only code that posts a transfer between wallets. The transaction locks wallets in a consistent order and records one settlement per payment ID.
 
-## Features
+| API status | Meaning | Effect on funds |
+| --- | --- | --- |
+| `pending` | Waiting for fraud review | Reserved from available funds |
+| `approved` | Waiting for provider submission or retry | Reserved |
+| `processing` | Provider intent still open | Reserved |
+| `settling` | Provider confirmed success | Reserved until posting |
+| `settled` | Both wallets and the settlement record committed | Posted once |
+| `blocked` or `failed` | Fraud rejection or confirmed provider failure | Reservation released |
 
-### 💰 Payment Processing
-- **Atomic SQL Transactions** — All balance mutations wrapped in `BEGIN/COMMIT/ROLLBACK` with row-level locking (`SELECT ... FOR UPDATE`)
-- **Idempotent API** — Redis-backed idempotency keys prevent duplicate charges from retries or double-clicks
-- **Stripe Integration** — Simulated charge processing with cryptographic webhook signature validation (HMAC)
+The initial HTTP 201 response acknowledges acceptance. Poll the payment resource to see the outcome. Top-ups are separate simulated funding operations and use `completed`.
 
-### 🤖 AI Fraud Detection
-- **Async Risk Scoring** — Transaction metadata (velocity, amount, geo, IP) forwarded via message broker to the Python AI engine without blocking the payment response
-- **ML Classification** — XGBoost / Isolation Forest model scores anomaly probability in real time
-- **Auto-Block** — High-risk verdicts write blocking rules directly to Redis; the gateway drops subsequent requests from flagged IPs instantly
+## Local demo
 
-### 🛡️ Security & Hardening
-- **Sliding-Window Rate Limiting** — Redis-backed, per-IP and per-user request throttling
-- **SQL Injection Protection** — Middleware sanitizes payloads before they reach the database layer
-- **Payload Size Enforcement** — Rejects abnormally large JSON bodies at the gateway
-- **JWT Authentication** — Stateless, token-based auth with configurable expiry and refresh
+Use Docker Compose, Node.js 22 and a fresh local database. Commands below use PowerShell. Keep the sample credentials on your own machine. Copy the example only if you do not already have a local environment file.
 
-### ⚡ Performance & Scalability
-- **L7 Load Balancing** — Nginx/HAProxy with least-connections algorithm across N Node.js instances
-- **Connection Pooling** — Managed database connection pools prevent resource exhaustion under load
-- **Distributed Locking** — Redis-backed locks prevent race conditions during concurrent balance operations
-- **Horizontal Pod Autoscaling** — Kubernetes HPA scales Node.js and AI pods based on CPU utilization
-
----
-
-## Tech Stack
-
-| Layer | Technology |
-|---|---|
-| API Gateway | Node.js 18+ · Express |
-| AI Engine | Python 3.11+ · FastAPI · scikit-learn · XGBoost |
-| Database | PostgreSQL 15+ |
-| Cache / State | Redis 7+ |
-| Message Broker | RabbitMQ / Redis Streams |
-| Payments | Stripe API |
-| Load Balancer | Nginx / HAProxy |
-| Containers | Docker · Docker Compose |
-| Orchestration | Kubernetes (EKS / GKE) |
-| CI/CD | GitHub Actions |
-| Monitoring | Prometheus · Grafana |
-
----
-
-## Prerequisites
-
-- [Node.js](https://nodejs.org/) >= 18.x
-- [Python](https://python.org/) >= 3.11
-- [Docker](https://docker.com/) & Docker Compose
-- [PostgreSQL](https://postgresql.org/) >= 15 (or use Docker)
-- [Redis](https://redis.io/) >= 7 (or use Docker)
-- A [Stripe](https://stripe.com/) test-mode API key
-
----
-
-## Quick Start
-
-### 1. Clone the repository
-
-```bash
-git clone https://github.com/your-org/apiGateways.git
-cd apiGateways
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+docker compose up --build -d
+docker compose ps
+npm.cmd ci --prefix gateway
+$env:DATABASE_URL = 'postgresql://gateway_user:gateway_secret_password@127.0.0.1:5432/payments_db'
+npm.cmd --prefix gateway run seed
 ```
 
-### 2. Configure environment variables
+The example file explicitly sets `PAYMENT_PROVIDER=simulated`. Each seeded account receives one recorded $10,000 opening credit. The seed command skips existing users. If you changed the database credentials or port, adjust the host connection string. Keep the Compose database host set to `postgres` inside containers.
 
-```bash
-cp .env.example .env
-# Edit .env with your configuration (see Environment Variables below)
+```powershell
+$api = 'http://127.0.0.1:3000/api/v1'
+function Get-DemoLogin([string]$name) {
+  $body = @{email="$name@fintech.test"; password='password123'} | ConvertTo-Json
+  Invoke-RestMethod "$api/auth/login" -Method Post -ContentType 'application/json' -Body $body
+}
+$alice = Get-DemoLogin 'alice'
+$bob = Get-DemoLogin 'bob'
+$headers = @{Authorization="Bearer $($alice.token)"; 'Idempotency-Key'=[guid]::NewGuid().ToString()}
+$body = @{recipientId=$bob.user.id; amount='10.01'; currency='USD'} | ConvertTo-Json
+$created = Invoke-RestMethod "$api/payments" -Method Post -Headers $headers -ContentType 'application/json' -Body $body
+$created.payment
+Invoke-RestMethod "$api/payments/$($created.payment.id)" -Headers $headers | Select-Object -ExpandProperty payment
+Invoke-RestMethod "$api/wallets/$($alice.user.id)" -Headers $headers | Select-Object -ExpandProperty wallet
+npm.cmd --prefix gateway run reconcile
 ```
 
-### 3. Launch with Docker Compose
+Repeat the GET until the transfer settles. Alice should have $9,989.99. Retry the POST with the identical headers and body to see the same payment ID. Reusing the key for a different amount returns HTTP 409. A new transfer requires a new key. Remove the shell override with `Remove-Item Env:DATABASE_URL` before subsequent Compose commands so the containers continue using the database service name.
 
-```bash
-docker-compose up --build
+## API
+
+All application routes begin with `/api/v1`. Pass the login token as a Bearer token. A payment accepts a recipient **user UUID**, an optional description and a USD amount from $0.50 through $999,999.99. Use decimal strings for exact cents. Keep each idempotency key to 1–255 printable non-space ASCII characters. The prefix `v2:` is reserved.
+
+| Method and path | Purpose |
+| --- | --- |
+| POST `/auth/register`, `/auth/login` | Email and password authentication |
+| POST `/auth/refresh` | Rotate a single-use refresh token |
+| POST `/payments` | Create a reservation with an Idempotency-Key header |
+| GET `/payments/:id`, `/payments?limit=20&offset=0` | View your payments and final status |
+| GET `/wallets/:id` | View posted and available balances for your own user or wallet ID |
+| POST `/wallets/:id/topup` | Simulate up to $100,000 of funding in development or test with an Idempotency-Key |
+| POST `/webhooks/stripe` | Raw, signed Stripe test webhook |
+
+The gateway listens on port 3000, the ledger service on 3001 and the fraud service on 8000. All three expose `/health`. Gateway and fraud metrics are available on `/metrics`, with Prometheus on port 9090. Compose publishes ports on loopback. The Nginx file is an optional example outside the default stack.
+
+## Provider and scoring options
+
+- For Stripe, set `PAYMENT_PROVIDER=stripe-test`, a private `sk_test_` key and the webhook signing secret in your untracked environment file. Configure test webhook forwarding to `/api/v1/webhooks/stripe`. This adapter uses Stripe's test card. Never use this project for live funds.
+- For an offline demo, choose `simulated` in development or test. The API records the selected provider on each payment. A worker refuses to switch providers for outstanding work.
+- The Python worker uses demo rules when trained artifacts are absent. A degraded health response reports this condition. `FALLBACK_THRESHOLD=0.55` and `FRAUD_THRESHOLD=0.85` are separate experiment settings. Neither value is calibrated against real customers. The public scoring preview is read-only. IP blocking defaults to off because many customers can share an address.
+- To reproduce synthetic training, install the Python requirements below, then run `python -m src.model.train` inside the AI service directory and rebuild its image. Load only trusted joblib files. Model artifacts are excluded from Git. Synthetic test scores cannot establish real-world precision or recall.
+
+## Verification
+
+Run from the repository root with disposable PostgreSQL and Redis 7 instances. Integration tests use randomly named schemas and streams. The pipeline test launches a Python worker, the gateway HTTP app and the ledger consumer. The Stripe call is stubbed. Python needs to be available as `python` or via the `PYTHON` environment variable.
+
+```powershell
+npm.cmd ci --prefix gateway
+npm.cmd ci --prefix ledger-service
+python -m pip install -r ai-engine/requirements.txt pytest
+npm.cmd --prefix gateway run lint
+npm.cmd --prefix gateway test
+python -m pytest ai-engine/tests -q
+$env:TEST_DATABASE_URL = 'postgresql://gateway_user:gateway_secret_password@127.0.0.1:5432/payments_db'
+$env:TEST_REDIS_URL = 'redis://127.0.0.1:6379'
+npm.cmd --prefix gateway run test:integration
+npm.cmd --prefix gateway run test:pipeline
 ```
 
-This starts **all services** — the Node.js API gateway, Python AI engine, PostgreSQL, Redis, and the message broker.
-
-### 4. Seed test data
-
-```bash
-docker-compose exec api node scripts/seed.js
-```
-
-### 5. Verify
-
-```bash
-curl http://localhost:3000/health
-# → { "status": "ok", "services": { "postgres": "connected", "redis": "connected", "ai_engine": "healthy" } }
-```
-
----
-
-## API Endpoints
-
-### Authentication
-
-| Method | Endpoint | Description |
-|---|---|---|
-| `POST` | `/api/v1/auth/register` | Register a new user |
-| `POST` | `/api/v1/auth/login` | Authenticate and receive JWT |
-| `POST` | `/api/v1/auth/refresh` | Refresh an expired token |
-
-### Wallets
-
-| Method | Endpoint | Description |
-|---|---|---|
-| `GET` | `/api/v1/wallets/:id` | Get wallet balance |
-| `POST` | `/api/v1/wallets/:id/topup` | Add funds to wallet |
-
-### Payments
-
-| Method | Endpoint | Description | Headers |
-|---|---|---|---|
-| `POST` | `/api/v1/payments` | Initiate a payment | `Idempotency-Key: <uuid>` |
-| `GET` | `/api/v1/payments/:id` | Get payment status | — |
-| `GET` | `/api/v1/payments` | List payment history | — |
-
-### Webhooks
-
-| Method | Endpoint | Description |
-|---|---|---|
-| `POST` | `/api/v1/webhooks/stripe` | Stripe webhook receiver (signature-validated) |
-
-### System
-
-| Method | Endpoint | Description |
-|---|---|---|
-| `GET` | `/health` | Service health check |
-| `GET` | `/metrics` | Prometheus metrics endpoint |
-
----
-
-## Environment Variables
-
-| Variable | Description | Default |
-|---|---|---|
-| `NODE_ENV` | Runtime environment | `development` |
-| `PORT` | API gateway port | `3000` |
-| `DATABASE_URL` | PostgreSQL connection string | `postgresql://user:pass@localhost:5432/payments` |
-| `REDIS_URL` | Redis connection string | `redis://localhost:6379` |
-| `JWT_SECRET` | Secret key for JWT signing | — |
-| `JWT_EXPIRY` | Token expiration duration | `15m` |
-| `STRIPE_SECRET_KEY` | Stripe API secret key (test mode) | — |
-| `STRIPE_WEBHOOK_SECRET` | Stripe webhook signing secret | — |
-| `AI_ENGINE_URL` | Python AI service URL | `http://ai-engine:8000` |
-| `BROKER_URL` | RabbitMQ / Redis Streams URL | `amqp://localhost:5672` |
-| `RATE_LIMIT_WINDOW_MS` | Rate limit window (ms) | `60000` |
-| `RATE_LIMIT_MAX_REQUESTS` | Max requests per window | `100` |
-| `LOG_LEVEL` | Logging verbosity | `info` |
-
----
-
-## Project Structure
-
-```
-apiGateways/
-├── docker-compose.yml          # Full-stack local environment
-├── .env.example                # Environment variable template
-├── .github/
-│   └── workflows/
-│       └── ci.yml              # CI/CD pipeline
-│
-├── gateway/                    # Node.js API Gateway
-│   ├── Dockerfile
-│   ├── package.json
-│   ├── src/
-│   │   ├── app.js              # Express application setup
-│   │   ├── server.js           # Server entry point
-│   │   ├── config/             # Configuration management
-│   │   ├── middleware/         # Auth, rate-limit, validation, security
-│   │   ├── routes/             # API route definitions
-│   │   ├── controllers/       # Request handlers
-│   │   ├── services/          # Business logic (payments, wallets)
-│   │   ├── models/            # Database models & queries
-│   │   ├── utils/             # Helpers (logger, idempotency, locks)
-│   │   └── workers/           # Message broker consumers
-│   └── tests/
-│       ├── unit/
-│       └── integration/
-│
-├── ai-engine/                  # Python AI Microservice
-│   ├── Dockerfile
-│   ├── requirements.txt
-│   ├── src/
-│   │   ├── main.py             # FastAPI application
-│   │   ├── model/              # ML model loading & inference
-│   │   ├── schemas/            # Pydantic request/response models
-│   │   ├── services/           # Fraud scoring logic
-│   │   ├── config.py           # Service configuration
-│   │   └── worker.py           # Message broker consumer
-│   ├── models/                 # Serialized ML model files
-│   └── tests/
-│
-├── infra/                      # Infrastructure & deployment
-│   ├── nginx/
-│   │   └── nginx.conf          # Load balancer configuration
-│   ├── k8s/                    # Kubernetes manifests
-│   │   ├── gateway-deployment.yaml
-│   │   ├── ai-engine-deployment.yaml
-│   │   ├── hpa.yaml
-│   │   └── services.yaml
-│   └── monitoring/
-│       ├── prometheus.yml      # Prometheus scrape config
-│       └── grafana/            # Dashboard JSON definitions
-│
-├── scripts/                    # Utility scripts
-│   ├── seed.js                 # Database seeder
-│   └── migrate.js              # Schema migrations
-│
-└── docs/                       # Additional documentation
-```
-
----
-
-## Docker Compose Services
-
-| Service | Port | Description |
-|---|---|---|
-| `gateway` | `3000` | Node.js API Gateway |
-| `ai-engine` | `8000` | Python FastAPI AI Engine |
-| `postgres` | `5432` | PostgreSQL Database |
-| `redis` | `6379` | Redis Cache & State |
-| `rabbitmq` | `5672` / `15672` | Message Broker / Management UI |
-| `prometheus` | `9090` | Metrics Collection |
-| `grafana` | `3001` | Monitoring Dashboards |
-
----
-
-## Testing
-
-```bash
-# Run Node.js unit tests
-cd gateway && npm test
-
-# Run Node.js integration tests
-cd gateway && npm run test:integration
-
-# Run Python AI engine tests
-cd ai-engine && pytest
-
-# Run all tests via Docker
-docker-compose run --rm gateway npm test
-docker-compose run --rm ai-engine pytest
-```
-
----
-
-## Monitoring
-
-Once running, access the observability stack:
-
-- **Grafana Dashboards** → `http://localhost:3001` (default: admin/admin)
-- **Prometheus** → `http://localhost:9090`
-- **RabbitMQ Management** → `http://localhost:15672` (default: guest/guest)
-
-### Key Metrics Tracked
-
-| Metric | Description |
-|---|---|
-| `api_request_duration_p99` | API response latency (99th percentile) |
-| `db_pool_active_connections` | Active PostgreSQL connection pool count |
-| `db_pool_waiting_requests` | Queued requests waiting for a DB connection |
-| `redis_memory_used_bytes` | Redis memory consumption |
-| `ai_inference_duration_ms` | ML model inference time |
-| `fraud_detections_total` | Total transactions flagged as fraudulent |
-| `blocked_ips_total` | IPs auto-blocked by the AI engine |
-| `payments_processed_total` | Total successful payment transactions |
-
----
-
-## CI/CD Pipeline
-
-The GitHub Actions workflow (`.github/workflows/ci.yml`) runs on every push:
-
-1. **Lint** — ESLint (Node.js) + Bandit (Python) security scanning
-2. **Test** — Unit and integration test suites
-3. **Build** — Multi-stage Docker image builds
-4. **Push** — Images pushed to container registry
-5. **Deploy** — Rolling update to Kubernetes cluster
-
----
-
-## Contributing
-
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Commit your changes (`git commit -m 'feat: add amazing feature'`)
-4. Push to the branch (`git push origin feature/amazing-feature`)
-5. Open a Pull Request
-
-Please ensure all tests pass and linting is clean before submitting.
-
----
-
-## License
-
-This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
-
----
-
-<div align="center">
-
-**Built with ❤️ for financial-grade reliability**
-
-</div>
+The optional `k6 run tests/load/payment_stress_test.js` script uses real login responses on a local simulated stack. It measures acceptance. Check settlement lag and run reconciliation after the queue drains. See [the architecture review](docs/payment-integrity.md) for evidence, operating limits and the next tests to run.
