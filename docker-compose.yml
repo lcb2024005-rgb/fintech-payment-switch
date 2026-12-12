@@ -1,5 +1,5 @@
 # =============================================================================
-# AI-Powered Fintech Payment Gateway — Docker Compose
+# Fintech Payment Switch — Docker Compose
 # =============================================================================
 # Usage:
 #   docker-compose up --build        # Build and start all services
@@ -25,7 +25,7 @@ services:
       - JWT_SECRET=${JWT_SECRET:-dev-jwt-secret-change-me}
       - JWT_EXPIRY=${JWT_EXPIRY:-15m}
       - JWT_REFRESH_EXPIRY=${JWT_REFRESH_EXPIRY:-7d}
-      - PAYMENT_PROVIDER=${PAYMENT_PROVIDER:-stripe-test}
+      - PAYMENT_PROVIDER=${PAYMENT_PROVIDER:-simulated}
       - STRIPE_SECRET_KEY=${STRIPE_SECRET_KEY:-sk_test_placeholder}
       - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET:-whsec_placeholder}
       - FRAUD_STREAM_NAME=${FRAUD_STREAM_NAME:-fraud:transactions}
@@ -158,7 +158,7 @@ services:
 
   # ── Prometheus Monitoring ────────────────────────────────────────────────
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.1.0
     container_name: fintech-prometheus
     ports:
       - "127.0.0.1:9090:9090"

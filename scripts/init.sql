@@ -1,5 +1,5 @@
 -- =============================================================================
--- AI-Powered Fintech Payment Gateway — Database Schema
+-- Fintech Payment Switch — Database Schema
 -- =============================================================================
 -- This script runs automatically on first PostgreSQL container startup
 -- via Docker entrypoint: /docker-entrypoint-initdb.d/01-init.sql

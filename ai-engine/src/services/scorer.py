@@ -5,11 +5,13 @@
 # =============================================================================
 
 import logging
-import redis.asyncio as aioredis
 from typing import Optional
+
+import redis.asyncio as aioredis
+
 from ..config import settings
 from ..model.fraud_model import fraud_model
-from ..schemas.transaction import TransactionInput, FraudScore
+from ..schemas.transaction import FraudScore, TransactionInput
 
 logger = logging.getLogger(__name__)
 

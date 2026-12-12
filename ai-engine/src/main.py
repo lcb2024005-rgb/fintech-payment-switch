@@ -5,20 +5,20 @@
 # worker in the background on startup.
 # =============================================================================
 
-import time
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
-from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from starlette.responses import Response
 
 from .config import settings
 from .model.fraud_model import fraud_model
-from .schemas.transaction import TransactionInput, FraudScore, HealthResponse
-from .services.scorer import score_transaction, get_redis, close_redis
+from .schemas.transaction import FraudScore, HealthResponse, TransactionInput
 from .services.db import healthy
+from .services.scorer import close_redis, get_redis, score_transaction
 from .worker import worker
 
 # ── Logging Setup ─────────────────────────────────────────────────────────────
@@ -117,7 +117,7 @@ async def score_endpoint(transaction: TransactionInput):
 
     except Exception as e:
         logger.error("Scoring endpoint error: %s", str(e), exc_info=True)
-        raise HTTPException(status_code=500, detail="Scoring failed")
+        raise HTTPException(status_code=500, detail="Scoring failed") from e
 
 
 @app.get("/health", response_model=HealthResponse)

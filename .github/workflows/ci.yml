@@ -2,10 +2,10 @@
 # CI/CD Pipeline — GitHub Actions
 # =============================================================================
 # Runs on every push and pull request:
-# 1. Lint (ESLint + Bandit)
-# 2. Test (Jest + Pytest)
+# 1. Lint (ESLint for both Node services, Ruff + Bandit for Python)
+# 2. Test (Jest, node:test, Pytest, PostgreSQL integration, full pipeline)
 # 3. Build Docker images
-# 4. Push to GitHub Container Registry
+# 4. Push to GitHub Container Registry (main only)
 # =============================================================================
 
 name: CI/CD Pipeline
@@ -36,15 +36,22 @@ jobs:
         with:
           node-version: "22"
           cache: "npm"
-          cache-dependency-path: gateway/package-lock.json
+          cache-dependency-path: |
+            gateway/package-lock.json
+            ledger-service/package-lock.json
 
       - name: Install Node.js dependencies
-        working-directory: ./gateway
-        run: npm ci
+        run: |
+          npm ci --prefix gateway
+          npm ci --prefix ledger-service
 
-      - name: Run ESLint
+      - name: Run ESLint (gateway)
         working-directory: ./gateway
         run: npx eslint src/ --ext .js --max-warnings 0
+
+      - name: Run ESLint (ledger service)
+        working-directory: ./ledger-service
+        run: npm run lint
 
       # Python linting
       - name: Setup Python
@@ -52,8 +59,12 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install Bandit
-        run: pip install bandit
+      - name: Install Ruff and Bandit
+        run: pip install ruff bandit
+
+      - name: Run Ruff
+        working-directory: ./ai-engine
+        run: ruff check src/ tests/
 
       - name: Run Bandit security scan
         working-directory: ./ai-engine
@@ -128,11 +139,15 @@ jobs:
           STRIPE_SECRET_KEY: sk_test_placeholder
           STRIPE_WEBHOOK_SECRET: whsec_placeholder
 
-      - name: Install ledger and test transaction invariants
+      - name: Install ledger and run its unit tests
+        run: |
+          npm ci --prefix ledger-service
+          npm --prefix ledger-service test
+
+      - name: Test transaction invariants and audit runtime dependencies
         env:
           TEST_DATABASE_URL: postgresql://gateway_user:gateway_secret_password@localhost:5432/payments_db
         run: |
-          npm ci --prefix ledger-service
           npm --prefix gateway run test:integration
           npm audit --prefix gateway --omit=dev --audit-level=high
           npm audit --prefix ledger-service --omit=dev --audit-level=high

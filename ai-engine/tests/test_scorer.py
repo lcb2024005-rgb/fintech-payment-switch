@@ -2,17 +2,17 @@
 # AI Engine Tests — Fraud Scorer
 # =============================================================================
 
+import os
+import sys
+
 import pytest
-import asyncio
-from unittest.mock import AsyncMock, patch, MagicMock
+from pydantic import ValidationError
 
 # Adjust path for standalone test execution
-import sys
-import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from src.schemas.transaction import TransactionInput, FraudScore
 from src.model.fraud_model import FraudDetectionModel
+from src.schemas.transaction import FraudScore, TransactionInput
 
 
 class TestFraudDetectionModel:
@@ -111,7 +111,7 @@ class TestTransactionInput:
 
     def test_invalid_negative_amount(self):
         """Negative amounts are rejected by Pydantic validation."""
-        with pytest.raises(Exception):
+        with pytest.raises(ValidationError):
             TransactionInput(
                 payment_id="test-123",
                 user_id="user-456",
@@ -120,7 +120,7 @@ class TestTransactionInput:
 
     def test_zero_amount_rejected(self):
         """Zero amounts are rejected (gt=0 constraint)."""
-        with pytest.raises(Exception):
+        with pytest.raises(ValidationError):
             TransactionInput(
                 payment_id="test-123",
                 user_id="user-456",
@@ -156,7 +156,7 @@ class TestFraudScore:
 
     def test_score_bounds(self):
         """Score must be between 0.0 and 1.0."""
-        with pytest.raises(Exception):
+        with pytest.raises(ValidationError):
             FraudScore(
                 payment_id="test-123",
                 score=1.5,  # Invalid — exceeds 1.0

@@ -3,8 +3,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
-from src.services.scorer import score_transaction
 from src.schemas.transaction import TransactionInput
+from src.services.scorer import score_transaction
 from src.worker import FraudStreamWorker
 
 

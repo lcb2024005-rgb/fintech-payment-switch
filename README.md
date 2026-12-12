@@ -1,27 +1,49 @@
 # Fintech Payment Switch
 
-A backend sandbox for exploring what happens when a payment request, fraud decision, provider callback or settlement message arrives more than once. The API accepts USD transfers between local wallets. You can run the entire flow offline or use Stripe in test mode. Live keys are rejected.
+[![CI/CD Pipeline](https://github.com/lcb2024005-rgb/fintech-payment-switch/actions/workflows/ci.yml/badge.svg)](https://github.com/lcb2024005-rgb/fintech-payment-switch/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![Node.js 22](https://img.shields.io/badge/Node.js-22-339933?logo=nodedotjs&logoColor=white)
+![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
+![PostgreSQL 15](https://img.shields.io/badge/PostgreSQL-15-4169E1?logo=postgresql&logoColor=white)
+![Redis 7](https://img.shields.io/badge/Redis-7-DC382D?logo=redis&logoColor=white)
 
-**Upgrading an existing database?** Read the [migration and incident notes](docs/payment-integrity.md#upgrading-an-existing-database) before you start any new services. Earlier versions could move balances before review and again at settlement.
+An event-driven payment backend built to answer one question: **what happens when a payment request, fraud decision, provider callback or settlement message arrives more than once?**
 
-## Follow a payment
+Three services — a Node.js API gateway, a Python fraud engine and a Node.js ledger — pass work through PostgreSQL and Redis Streams. Every hand-off is safe to retry, and money moves exactly once. The API accepts USD transfers between local wallets. You can run the whole flow offline or against Stripe in test mode. Live keys are rejected.
+
+## What it demonstrates
+
+| Problem | How this project handles it |
+| --- | --- |
+| Client retries a POST after a timeout | **Idempotency keys** scoped to user and operation. The key claim, the reservation and the stored response commit in one transaction. A replay returns the original response; a changed payload returns `409`. |
+| Database write succeeds but the queue publish fails | **Transactional outbox.** Events are written to `outbox_events` in the same transaction as the payment, then a dispatcher leases and publishes them. |
+| Funds spent twice while a payment is under review | **Reservations.** Available balance subtracts every open payment. Funds move only at settlement. |
+| A worker crashes mid-message | **At-least-once consumers** on Redis Streams consumer groups. `XAUTOCLAIM` recovers idle messages; poison messages go to a dead-letter stream. |
+| The same settlement is delivered twice, or concurrently | The ledger locks the payment row, re-reads every financial field from PostgreSQL and inserts one `settlements` row per payment (unique constraint). Stream contents are treated as untrusted hints. |
+| Two opposing transfers deadlock | Wallets are always locked in `user_id` order. |
+| Floating-point money errors | Strict decimal parsing into integer cents at the API boundary; `NUMERIC` in PostgreSQL. |
+| Silent ledger drift | A read-only **reconciler** rebuilds every balance from opening credits and settlements and flags mismatches. |
+
+The [payment integrity review](docs/payment-integrity.md) records the original defects, the fixes and the evidence for each.
+
+## Architecture
 
 ```mermaid
 flowchart LR
-  A[Authenticated request] --> B[PostgreSQL reservation and outbox]
-  B --> C[Redis fraud queue]
-  C --> D[Python fraud worker]
-  D -->|blocked| E[Release reservation]
-  D -->|approved| F[Durable charge job]
-  F --> G[Simulator or Stripe test]
-  G -->|declined| E
-  G -->|succeeded| H[Settlement outbox]
-  H --> I[Redis settlement queue]
-  I --> J[Ledger service]
+  A[Client] -->|POST /payments| B[API gateway]
+  B --> C[(PostgreSQL<br/>reservation + outbox)]
+  C --> D[Outbox dispatcher]
+  D -->|fraud:transactions| E[Python fraud engine]
+  E -->|blocked| F[Release reservation]
+  E -->|approved| G[Charge job]
+  G --> H[Simulator or Stripe test]
+  H -->|declined| F
+  H -->|succeeded| I[Settlement outbox]
+  I -->|ledger:settlements| J[Ledger service]
   J --> K[One atomic debit and credit]
 ```
 
-PostgreSQL holds the payment, decision, provider reference and settlement. Redis carries a payment ID. Consumers retrieve the amount and accounts from the database. The ledger service is the only code that posts a transfer between wallets. The transaction locks wallets in a consistent order and records one settlement per payment ID.
+PostgreSQL is the source of truth for the payment, the fraud decision, the provider reference and the settlement. Redis carries only a payment ID. Consumers load the amount and accounts from the database, so a forged or replayed stream message cannot redirect funds. The ledger service is the only code that posts a transfer between wallets.
 
 | API status | Meaning | Effect on funds |
 | --- | --- | --- |
@@ -32,11 +54,23 @@ PostgreSQL holds the payment, decision, provider reference and settlement. Redis
 | `settled` | Both wallets and the settlement record committed | Posted once |
 | `blocked` or `failed` | Fraud rejection or confirmed provider failure | Reservation released |
 
-The initial HTTP 201 response acknowledges acceptance. Poll the payment resource to see the outcome. Top-ups are separate simulated funding operations and use `completed`.
+The initial `201` response acknowledges acceptance. Poll the payment resource to see the outcome. Top-ups are separate simulated funding operations and use `completed`.
 
-## Local demo
+## Tech stack
 
-Use Docker Compose, Node.js 22 and a fresh local database. Commands below use PowerShell. Keep the sample credentials on your own machine. Copy the example only if you do not already have a local environment file.
+| Layer | Technology |
+| --- | --- |
+| API gateway | Node.js 22, Express 4, `pg`, `ioredis`, JWT (HS256) with rotating single-use refresh tokens, bcrypt, Helmet |
+| Fraud engine | Python 3.11, FastAPI, XGBoost + Isolation Forest (rule-based fallback when no model is trained), `redis-py` async |
+| Ledger service | Node.js 22, Redis Streams consumer group, PostgreSQL transactions |
+| Data | PostgreSQL 15, Redis 7 (AOF on, `noeviction`) |
+| Payments | Built-in simulator or Stripe test mode with signed webhooks |
+| Operations | Docker Compose, Prometheus metrics, Redis-backed sliding-window rate limiting |
+| CI/CD | GitHub Actions: ESLint, Ruff, Bandit, unit + integration + pipeline tests, image publish to GHCR |
+
+## Quick start
+
+Requires Docker, Node.js 22 and PowerShell (commands translate directly to bash). Keep the sample credentials on your own machine.
 
 ```powershell
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
@@ -47,7 +81,9 @@ $env:DATABASE_URL = 'postgresql://gateway_user:gateway_secret_password@127.0.0.1
 npm.cmd --prefix gateway run seed
 ```
 
-The example file explicitly sets `PAYMENT_PROVIDER=simulated`. Each seeded account receives one recorded $10,000 opening credit. The seed command skips existing users. If you changed the database credentials or port, adjust the host connection string. Keep the Compose database host set to `postgres` inside containers.
+The stack defaults to `PAYMENT_PROVIDER=simulated`, so no Stripe account is needed. The seed creates `alice`, `bob` and `charlie` (`@fintech.test`, password `password123`), each with one recorded $10,000 opening credit, and skips users that already exist.
+
+Send $10.01 from Alice to Bob:
 
 ```powershell
 $api = 'http://127.0.0.1:3000/api/v1'
@@ -58,7 +94,7 @@ function Get-DemoLogin([string]$name) {
 $alice = Get-DemoLogin 'alice'
 $bob = Get-DemoLogin 'bob'
 $headers = @{Authorization="Bearer $($alice.token)"; 'Idempotency-Key'=[guid]::NewGuid().ToString()}
-$body = @{recipientId=$bob.user.id; amount='10.01'; currency='USD'} | ConvertTo-Json
+$body = @{recipientId=$bob.user.id; amount='10.01'; currency='USD'; description='Invoice #42'} | ConvertTo-Json
 $created = Invoke-RestMethod "$api/payments" -Method Post -Headers $headers -ContentType 'application/json' -Body $body
 $created.payment
 Invoke-RestMethod "$api/payments/$($created.payment.id)" -Headers $headers | Select-Object -ExpandProperty payment
@@ -66,41 +102,64 @@ Invoke-RestMethod "$api/wallets/$($alice.user.id)" -Headers $headers | Select-Ob
 npm.cmd --prefix gateway run reconcile
 ```
 
-Repeat the GET until the transfer settles. Alice should have $9,989.99. Retry the POST with the identical headers and body to see the same payment ID. Reusing the key for a different amount returns HTTP 409. A new transfer requires a new key. Remove the shell override with `Remove-Item Env:DATABASE_URL` before subsequent Compose commands so the containers continue using the database service name.
+Repeat the GET until the status is `settled`; Alice then has $9,989.99. Things to try:
+
+- Re-send the POST with the same headers and body: you get the same payment ID back.
+- Re-send it with the same key but a different amount: `409 Conflict`.
+- Run `npm.cmd --prefix gateway run reconcile` at any point: it exits `0` when every balance matches its history.
+
+Run `Remove-Item Env:DATABASE_URL` before further Compose commands so the containers keep using the `postgres` service name.
 
 ## API
 
-All application routes begin with `/api/v1`. Pass the login token as a Bearer token. A payment accepts a recipient **user UUID**, an optional description and a USD amount from $0.50 through $999,999.99. Use decimal strings for exact cents. Keep each idempotency key to 1–255 printable non-space ASCII characters. The prefix `v2:` is reserved.
+All routes begin with `/api/v1`. Send the login token as `Authorization: Bearer <token>`. A payment takes a recipient **user UUID**, an optional description (up to 500 characters) and a USD amount from $0.50 to $999,999.99. Send amounts as decimal strings for exact cents. Idempotency keys are 1–255 printable non-space ASCII characters; the prefix `v2:` is reserved.
 
 | Method and path | Purpose |
 | --- | --- |
-| POST `/auth/register`, `/auth/login` | Email and password authentication |
+| POST `/auth/register`, `/auth/login` | Email and password authentication (rate-limited) |
 | POST `/auth/refresh` | Rotate a single-use refresh token |
-| POST `/payments` | Create a reservation with an Idempotency-Key header |
-| GET `/payments/:id`, `/payments?limit=20&offset=0` | View your payments and final status |
-| GET `/wallets/:id` | View posted and available balances for your own user or wallet ID |
-| POST `/wallets/:id/topup` | Simulate up to $100,000 of funding in development or test with an Idempotency-Key |
+| POST `/payments` | Create a reservation; requires `Idempotency-Key` |
+| GET `/payments/:id`, `/payments?limit=20&offset=0` | View your payments and their status |
+| GET `/wallets/:id` | Posted and available balance for your own user or wallet ID |
+| POST `/wallets/:id/topup` | Simulated funding up to $100,000 (development and test only); requires `Idempotency-Key` |
 | POST `/webhooks/stripe` | Raw, signed Stripe test webhook |
 
-The gateway listens on port 3000, the ledger service on 3001 and the fraud service on 8000. All three expose `/health`. Gateway and fraud metrics are available on `/metrics`, with Prometheus on port 9090. Compose publishes ports on loopback. The Nginx file is an optional example outside the default stack.
+| Service | Port | Endpoints |
+| --- | --- | --- |
+| Gateway | 3000 | `/health`, `/metrics` |
+| Ledger service | 3001 | `/health` |
+| Fraud engine | 8000 | `/health`, `/metrics`, `/score` (read-only preview), `/docs` (OpenAPI) |
+| Prometheus | 9090 | Scrapes gateway and fraud engine |
 
-## Provider and scoring options
+Compose publishes every port on `127.0.0.1` only. The Nginx file in `infra/nginx` is an optional example outside the default stack.
 
-- For Stripe, set `PAYMENT_PROVIDER=stripe-test`, a private `sk_test_` key and the webhook signing secret in your untracked environment file. Configure test webhook forwarding to `/api/v1/webhooks/stripe`. This adapter uses Stripe's test card. Never use this project for live funds.
-- For an offline demo, choose `simulated` in development or test. The API records the selected provider on each payment. A worker refuses to switch providers for outstanding work.
-- The Python worker uses demo rules when trained artifacts are absent. A degraded health response reports this condition. `FALLBACK_THRESHOLD=0.55` and `FRAUD_THRESHOLD=0.85` are separate experiment settings. Neither value is calibrated against real customers. The public scoring preview is read-only. IP blocking defaults to off because many customers can share an address.
-- To reproduce synthetic training, install the Python requirements below, then run `python -m src.model.train` inside the AI service directory and rebuild its image. Load only trusted joblib files. Model artifacts are excluded from Git. Synthetic test scores cannot establish real-world precision or recall.
+## Configuration
 
-## Verification
+- **Stripe test mode:** set `PAYMENT_PROVIDER=stripe-test`, a private `sk_test_` key and the webhook signing secret in your untracked `.env`. Forward test webhooks to `/api/v1/webhooks/stripe`. The adapter uses Stripe's test card. Never use this project for live funds.
+- **Simulator:** `simulated` works in development and test only. Each payment records its provider, and a worker refuses to switch providers for outstanding work.
+- **Fraud scoring:** without trained artifacts the engine uses demo rules and reports `degraded` health. `FALLBACK_THRESHOLD=0.55` (rules) and `FRAUD_THRESHOLD=0.85` (model) are independent and uncalibrated. Automatic IP blocking (`AUTO_BLOCK_IP`) is off by default because many customers can share an address.
+- **Training:** from `ai-engine/`, run `python -m src.model.train` on synthetic data, then rebuild the image. Artifacts are git-ignored. Load only trusted joblib files. Synthetic scores say nothing about real-world precision or recall.
 
-Run from the repository root with disposable PostgreSQL and Redis 7 instances. Integration tests use randomly named schemas and streams. The pipeline test launches a Python worker, the gateway HTTP app and the ledger consumer. The Stripe call is stubbed. Python needs to be available as `python` or via the `PYTHON` environment variable.
+## Testing
+
+| Layer | Command | Needs |
+| --- | --- | --- |
+| Gateway unit tests (Jest) | `npm --prefix gateway test` | nothing |
+| Ledger unit tests (`node:test`) | `npm --prefix ledger-service test` | nothing |
+| Fraud engine tests (pytest) | `python -m pytest ai-engine/tests -q` | nothing |
+| PostgreSQL integration | `npm --prefix gateway run test:integration` | PostgreSQL |
+| End-to-end pipeline | `npm --prefix gateway run test:pipeline` | PostgreSQL, Redis 7, Python |
+
+The integration suite covers rollback, webhook signatures, contested funds, duplicate settlement, refresh-token races and reconciliation. The pipeline test starts the Python worker, the gateway HTTP app and the ledger consumer against real PostgreSQL and Redis, with the Stripe call stubbed. Both use randomly named schemas and streams, so they can share a disposable database.
 
 ```powershell
 npm.cmd ci --prefix gateway
 npm.cmd ci --prefix ledger-service
 python -m pip install -r ai-engine/requirements.txt pytest
 npm.cmd --prefix gateway run lint
+npm.cmd --prefix ledger-service run lint
 npm.cmd --prefix gateway test
+npm.cmd --prefix ledger-service test
 python -m pytest ai-engine/tests -q
 $env:TEST_DATABASE_URL = 'postgresql://gateway_user:gateway_secret_password@127.0.0.1:5432/payments_db'
 $env:TEST_REDIS_URL = 'redis://127.0.0.1:6379'
@@ -108,4 +167,28 @@ npm.cmd --prefix gateway run test:integration
 npm.cmd --prefix gateway run test:pipeline
 ```
 
-The optional `k6 run tests/load/payment_stress_test.js` script uses real login responses on a local simulated stack. It measures acceptance. Check settlement lag and run reconciliation after the queue drains. See [the architecture review](docs/payment-integrity.md) for evidence, operating limits and the next tests to run.
+Python must be available as `python` or through the `PYTHON` environment variable. The optional `k6 run tests/load/payment_stress_test.js` script measures acceptance throughput on a local simulated stack; check settlement lag and run the reconciler after the queue drains.
+
+## Project layout
+
+```text
+gateway/          Express API: auth, payments, wallets, webhooks, outbox dispatcher, charge jobs
+ai-engine/        FastAPI fraud engine and Redis Streams worker (XGBoost + Isolation Forest)
+ledger-service/   Settlement consumer: the only code that moves money between wallets
+scripts/          Schema (init.sql), migrations, seed and read-only reconciler
+tests/            Cross-service integration, pipeline and k6 load tests
+infra/            Prometheus config and an optional Nginx example
+docs/             Payment integrity review and upgrade notes
+```
+
+## Upgrading an existing database
+
+Earlier versions could move balances before fraud review and again at settlement. Read the [migration and incident notes](docs/payment-integrity.md#upgrading-an-existing-database) before pointing the new services at an old database.
+
+## Limitations
+
+This is a sandbox for studying payment correctness, not a production system. Refunds, disputes, partial captures, multi-currency, operator review queues and per-service database roles are not implemented. Throughput and recovery from real process or machine failure have not been measured. The [integrity review](docs/payment-integrity.md#operating-limits-and-next-priorities) lists the next priorities.
+
+## License
+
+[MIT](LICENSE)

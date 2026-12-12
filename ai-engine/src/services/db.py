@@ -7,7 +7,9 @@
 
 import logging
 from typing import Optional
+
 from psycopg_pool import AsyncConnectionPool
+
 from ..config import settings
 
 logger = logging.getLogger(__name__)

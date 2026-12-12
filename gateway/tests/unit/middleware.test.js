@@ -102,73 +102,28 @@ describe('IP Blocker Middleware', () => {
   });
 });
 
-// ── Test: SQL Injection Guard ────────────────────────────────────────────────
-describe('SQL Injection Guard', () => {
-  let sqlInjectionGuard;
+// ── Test: Payload Size Guard ─────────────────────────────────────────────────
+describe('Payload Size Guard', () => {
+  const { payloadSizeGuard } = require('../../src/middleware/security');
 
-  beforeEach(() => {
-    jest.clearAllMocks();
-    ({ sqlInjectionGuard } = require('../../src/middleware/security'));
-  });
-
-  test('allows clean request bodies', () => {
-    const req = {
-      body: { email: 'alice@test.com', amount: 100 },
-      query: {},
-      params: {},
-    };
+  test('rejects a body larger than the limit with 413', () => {
+    const req = { headers: { 'content-length': '11' }, ip: '10.0.0.1' };
     const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
     const next = jest.fn();
 
-    sqlInjectionGuard(req, res, next);
+    payloadSizeGuard(10)(req, res, next);
 
-    expect(next).toHaveBeenCalled();
-  });
-
-  test('blocks UNION SELECT injection', () => {
-    const req = {
-      body: { name: "admin' UNION SELECT * FROM users--" },
-      query: {},
-      params: {},
-      ip: '10.0.0.1',
-      path: '/api/v1/auth/login',
-      method: 'POST',
-    };
-    const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
-    const next = jest.fn();
-
-    sqlInjectionGuard(req, res, next);
-
-    expect(res.status).toHaveBeenCalledWith(400);
+    expect(res.status).toHaveBeenCalledWith(413);
     expect(next).not.toHaveBeenCalled();
   });
 
-  test('blocks DROP TABLE injection in query params', () => {
-    const req = {
-      body: {},
-      query: { search: "'; DROP TABLE users;--" },
-      params: {},
-      ip: '10.0.0.1',
-      path: '/api/v1/search',
-      method: 'GET',
-    };
-    const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
+  test('passes a body at the limit', () => {
+    const req = { headers: { 'content-length': '10' } };
     const next = jest.fn();
 
-    sqlInjectionGuard(req, res, next);
+    payloadSizeGuard(10)(req, {}, next);
 
-    expect(res.status).toHaveBeenCalledWith(400);
-    expect(next).not.toHaveBeenCalled();
-  });
-
-  test('allows empty bodies', () => {
-    const req = { body: {}, query: {}, params: {} };
-    const res = {};
-    const next = jest.fn();
-
-    sqlInjectionGuard(req, res, next);
-
-    expect(next).toHaveBeenCalled();
+    expect(next).toHaveBeenCalledTimes(1);
   });
 });
 

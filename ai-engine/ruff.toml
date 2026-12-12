@@ -1,0 +1,10 @@
+# Ruff lint settings for the fraud engine. CI runs: ruff check src/ tests/
+target-version = "py311"
+line-length = 120
+
+[lint]
+# pycodestyle errors, pyflakes, import sorting and bugbear (likely bugs).
+select = ["E4", "E7", "E9", "F", "I", "B"]
+
+[lint.isort]
+known-first-party = ["src"]

@@ -5,11 +5,12 @@
 # XGBoost (supervised classification) for robust fraud scoring.
 # =============================================================================
 
-import os
 import logging
-import numpy as np
-import joblib
+import os
 from typing import Optional
+
+import joblib
+import numpy as np
 
 logger = logging.getLogger(__name__)
 

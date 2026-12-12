@@ -4,9 +4,10 @@
 # Request/response models for fraud scoring endpoints.
 # =============================================================================
 
-from pydantic import BaseModel, Field
-from typing import Optional
 from datetime import datetime, timezone
+from typing import Optional
+
+from pydantic import BaseModel, Field
 
 
 class TransactionInput(BaseModel):

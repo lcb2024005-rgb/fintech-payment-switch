@@ -10,14 +10,14 @@
 
 import os
 import sys
-import numpy as np
-import pandas as pd
-import joblib
 from datetime import datetime
 
+import joblib
+import numpy as np
+import pandas as pd
 from sklearn.ensemble import IsolationForest
-from sklearn.model_selection import train_test_split
 from sklearn.metrics import classification_report, roc_auc_score
+from sklearn.model_selection import train_test_split
 from xgboost import XGBClassifier
 
 # Add parent directory to path for standalone execution
@@ -188,7 +188,7 @@ def train_models(output_dir: str = "./models"):
     # Feature importance
     print("\nFeature Importance:")
     importances = xgb_model.feature_importances_
-    for name, imp in sorted(zip(feature_cols, importances), key=lambda x: -x[1]):
+    for name, imp in sorted(zip(feature_cols, importances, strict=True), key=lambda x: -x[1]):
         bar = "█" * int(imp * 50)
         print(f"   {name:20s} {imp:.4f} {bar}")
 
@@ -201,7 +201,7 @@ def train_models(output_dir: str = "./models"):
     joblib.dump(iso_forest, if_path)
     joblib.dump(xgb_model, xgb_path)
 
-    print(f"\n💾 Models saved:")
+    print("\n💾 Models saved:")
     print(f"   Isolation Forest: {if_path} ({os.path.getsize(if_path) / 1024:.1f} KB)")
     print(f"   XGBoost:          {xgb_path} ({os.path.getsize(xgb_path) / 1024:.1f} KB)")
     print(f"\n✅ Training complete! ({datetime.now().isoformat()})")

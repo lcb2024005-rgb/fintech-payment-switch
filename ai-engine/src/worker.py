@@ -7,14 +7,18 @@
 
 import asyncio
 import logging
-import socket
 import os
-import redis.asyncio as aioredis
+import socket
 from typing import Optional
-from .config import settings
 from uuid import UUID
+
+import redis.asyncio as aioredis
+
+from .config import settings
+from .services.db import close_pool as close_db_pool
+from .services.db import init_pool as init_db_pool
+from .services.db import pending_payment, update_transaction_status
 from .services.scorer import score_transaction
-from .services.db import pending_payment, update_transaction_status, init_pool as init_db_pool, close_pool as close_db_pool
 
 logger = logging.getLogger(__name__)
 
