@@ -6,7 +6,7 @@
 # =============================================================================
 
 # ── Stage 1: Builder ────────────────────────────────────────────────────────
-FROM node:22-alpine AS builder
+FROM node:22-alpine3.25 AS builder
 
 WORKDIR /build
 
@@ -17,7 +17,12 @@ COPY package.json package-lock.json* ./
 RUN npm ci --omit=dev && npm cache clean --force
 
 # ── Stage 2: Runtime ────────────────────────────────────────────────────────
-FROM node:22-alpine AS runtime
+FROM alpine:3.25 AS runtime
+
+# Keep the package manager and its dependencies in the build stage.
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates libstdc++
+COPY --from=builder /usr/local/bin/node /usr/local/bin/node
+RUN node --version
 
 # Security: run as non-root user
 RUN addgroup -S appgroup && adduser -S appuser -G appgroup

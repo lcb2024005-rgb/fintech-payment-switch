@@ -169,6 +169,21 @@ npm.cmd --prefix gateway run test:pipeline
 
 Python must be available as `python` or through the `PYTHON` environment variable. The optional `k6 run tests/load/payment_stress_test.js` script measures acceptance throughput on a local simulated stack; check settlement lag and run the reconciler after the queue drains.
 
+## Verification
+
+Measured locally on Windows with Docker Desktop, PostgreSQL 15 and Redis 7, using simulated payments and the fallback fraud rules. Runs started from commit `46257197` plus the fixes described in the [verification report](docs/verification/windows-verification-report.md).
+
+| Check | Observed result |
+| --- | --- |
+| Payment integrity | 36,718 accepted payments matched 36,718 settlements across 13 qualifying k6 runs |
+| Failure recovery | 7 injected failures. All 4,017 accepted payments settled; the other 178 attempts created no payment |
+| Concurrency | 16 integration cases repeated for 20 rounds, with no PostgreSQL deadlocks |
+| Steady load | 8,998 of 8,998 payments settled across three five-minute runs at 10/s. HTTP p95 was 18.8-24.2 ms |
+| Spike | 1,500 payments accepted during 30 seconds at 50/s |
+| One-hour soak | 18,000 payments settled at 5/s. HTTP p95 was 17.19 ms and settlement p95 was 1.50 s |
+
+These runs show behavior at the tested rates, not maximum capacity. Stripe was stubbed, and 51 high-severity package findings remain in the fraud engine image. The [evidence archive](docs/verification/windows-evidence.zip) holds the raw receipts, including failed and excluded runs.
+
 ## Project layout
 
 ```text
@@ -187,7 +202,7 @@ Earlier versions could move balances before fraud review and again at settlement
 
 ## Limitations
 
-This is a sandbox for studying payment correctness, not a production system. Refunds, disputes, partial captures, multi-currency, operator review queues and per-service database roles are not implemented. Throughput and recovery from real process or machine failure have not been measured. The [integrity review](docs/payment-integrity.md#operating-limits-and-next-priorities) lists the next priorities.
+This is a sandbox for studying payment correctness, not a production system. Refunds, disputes, partial captures, multi-currency, operator review queues and per-service database roles are not implemented. Maximum throughput and recovery from a full machine failure have not been measured; see [Verification](#verification) for the rates and container failures that were tested. The [integrity review](docs/payment-integrity.md#operating-limits-and-next-priorities) lists the next priorities.
 
 ## License
 

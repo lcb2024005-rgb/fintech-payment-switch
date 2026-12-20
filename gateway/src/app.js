@@ -33,9 +33,15 @@ if (process.env.TRUSTED_PROXY_CIDRS) {
 // 1. Security headers (Helmet)
 app.use(helmet());
 
-// 2. CORS
+// 2. Keep private JSON and operational responses out of shared caches.
+app.use((req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  next();
+});
+
+// Browser access is same-origin unless a specific frontend origin is configured.
 app.use(cors({
-  origin: process.env.CORS_ORIGIN || '*',
+  origin: process.env.CORS_ORIGIN ? [process.env.CORS_ORIGIN] : false,
   methods: ['GET', 'POST', 'PUT', 'DELETE'],
   allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key'],
 }));
