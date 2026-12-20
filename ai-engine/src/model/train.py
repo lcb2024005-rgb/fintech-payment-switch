@@ -76,15 +76,17 @@ def generate_synthetic_data(n_samples: int = 10000, fraud_rate: float = 0.03) ->
         "label": np.concatenate([normal_data["label"], fraud_data["label"]]),
     })
 
+    # Match the currency precision and the features computed at serving time.
+    # Make some fraud examples round by changing the amount itself. The
+    # feature extractor never sees the label when processing a real request.
+    df["amount"] = df["amount"].round(2)
+    round_mask = (df["label"] == 1) & (np.random.random(len(df)) < 0.6)
+    df.loc[round_mask, "amount"] = df.loc[round_mask, "amount"].round(-2)
+
     # Derived features
     df["amount_log"] = np.log1p(df["amount"])
     df["is_high_amount"] = (df["amount"] > 5000).astype(float)
     df["is_round_amount"] = ((df["amount"] % 100 == 0) & (df["amount"] > 0)).astype(float)
-
-    # Make ~60% of fraud amounts round
-    fraud_mask = df["label"] == 1
-    round_fraud = np.random.random(fraud_mask.sum()) < 0.6
-    df.loc[fraud_mask, "is_round_amount"] = round_fraud.astype(float)
 
     df["is_night"] = ((df["hour_of_day"] < 6) | (df["hour_of_day"] > 22)).astype(float)
 
