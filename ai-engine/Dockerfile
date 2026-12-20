@@ -33,6 +33,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm 
 # Copy installed Python packages from builder
 COPY --from=builder /install /usr/local
 
+# This image only runs preinstalled wheels. Drop the build tool and its vendored packages.
+RUN python -m pip uninstall -y setuptools && python -m pip check
+
 # Copy application source
 COPY src/ ./src/
 COPY models/ ./models/
