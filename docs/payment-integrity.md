@@ -33,6 +33,8 @@ The tests use synthetic accounts and no live money. Commands are in the [README]
 
 These checks do not measure sustained throughput or predict real fraud losses. Docker execution, the hosted CI workflow, native Redis 7, external Stripe test calls, the Nginx example, k6 and recovery from a real process or machine failure still require verification. The full gateway audit reported 22 moderate development dependency entries propagated from a glob advisory. The production-only audit excludes those tools. A separate Python dependency audit remains outstanding.
 
+A later local campaign covered Docker execution, Redis 7, k6 load, container failures and the Python dependency audit. See the [verification report](verification/windows-verification-report.md).
+
 ## Upgrading an existing database
 
 1. Stop old writers and consumers, preserve the old queues and take a restorable snapshot. Use a staging copy first. Never mix old and new workers.
