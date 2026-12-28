@@ -26,6 +26,20 @@ Three services — a Node.js API gateway, a Python fraud engine and a Node.js le
 
 The [payment integrity review](docs/payment-integrity.md) records the original defects, the fixes and the evidence for each.
 
+## Try the wallet
+
+![Switch wallet dashboard showing sample balances, cash flow and transaction status](docs/wallet-preview.png)
+
+Open [gateway/public/index.html](gateway/public/index.html) locally in a browser for a **demo wallet**. The sample data and transfers stay in that tab and reset on reload. This view works without Docker, Node or a network connection.
+
+For a **gateway-backed wallet**, follow [Quick start](#quick-start) and open [the local gateway](http://127.0.0.1:3000/). Sign in as `alice@fintech.test` with `password123` after seeding, or register a new account and use **Add money** in development. The gateway serves the frontend directly from `gateway/public`. No separate build or CORS configuration is needed.
+
+1. Open a second tab as Bob and copy his **Account ID** from the balance card. Payments use the user ID, which differs from the wallet ID.
+2. In Alice's tab, select **Send money**, paste Bob's ID, enter a USD amount and review the details. **Recipients** lets you label IDs for the current session.
+3. Watch the receipt update through settlement. If confirmation times out, **Retry** on that same screen reuses the request key. After leaving or reloading the screen, check history before starting another transfer.
+
+Cash flow includes completed top-ups and settled transfers by posting date in UTC. Transaction rows show local creation times. Session tokens and recipient labels live in browser memory and clear on sign-out or reload. The simulator and Stripe test mode both use test funds.
+
 ## Architecture
 
 ```mermaid
@@ -119,7 +133,8 @@ All routes begin with `/api/v1`. Send the login token as `Authorization: Bearer 
 | POST `/auth/register`, `/auth/login` | Email and password authentication (rate-limited) |
 | POST `/auth/refresh` | Rotate a single-use refresh token |
 | POST `/payments` | Create a reservation; requires `Idempotency-Key` |
-| GET `/payments/:id`, `/payments?limit=20&offset=0` | View your payments and their status |
+| GET `/payments/:id`, `/payments?limit=20&offset=0` | View your payments. Optional list filters are `direction` (sent, received, topup) and `status` (posted, open, unsuccessful). Both default to all. |
+| GET `/wallets/me/cash-flow` | Daily incoming and outgoing USD totals for the signed-in user over the last 30 UTC dates. Days without movement are omitted. |
 | GET `/wallets/:id` | Posted and available balance for your own user or wallet ID |
 | POST `/wallets/:id/topup` | Simulated funding up to $100,000 (development and test only); requires `Idempotency-Key` |
 | POST `/webhooks/stripe` | Raw, signed Stripe test webhook |

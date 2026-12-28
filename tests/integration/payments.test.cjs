@@ -111,6 +111,25 @@ test('concurrent dispatch and forged settlement fields cannot double post or red
   assert.equal(await status(id),'settled');
 });
 
+test('dashboard uses posted funds, handles filters and scopes totals to the signed-in user', async () => {
+  const flow = '/api/v1/wallets/me/cash-flow';
+  const get = (id, path) => request(app).get(path).set('Authorization', token(id)).expect(200);
+  await request(app).get(flow).expect(401);
+  const totals = async id => (await get(id, flow)).body.days.reduce((sum, day) =>
+    [sum[0] + Number(day.incoming), sum[1] + Number(day.outgoing)], [0, 0]);
+  assert.deepEqual(await totals(alice), [100, 1.23]);
+  assert.deepEqual(await totals(bob), [1.23, 0]);
+  assert.deepEqual(await totals(carol), [100, 0]);
+  const posted = await get(bob, '/api/v1/payments?direction=received&status=posted');
+  assert.deepEqual(posted.body.payments.map(p => p.amount), [1.23]);
+  const open = await get(alice, '/api/v1/payments?direction=sent&status=open');
+  assert.deepEqual(open.body.payments.map(p => p.amount).sort(), [10, 3]);
+  const rejected = await get(alice, '/api/v1/payments?status=unsuccessful');
+  assert.deepEqual(rejected.body.payments.map(p => p.status), ['blocked']);
+  await request(app).get('/api/v1/payments?direction=unknown').set('Authorization',token(bob)).expect(400);
+  await request(app).get('/api/v1/payments?status=open&status=posted').set('Authorization',token(bob)).expect(400);
+});
+
 test('competing payments cannot spend the same reserved balance', async () => {
   const pair = await Promise.all([post(carol,alice,60),post(carol,bob,60)]);
   assert.deepEqual(pair.map(r=>r.status).sort(),[201,422]);

@@ -107,13 +107,25 @@ const listPayments = async (req, res, next) => {
     }
     const limit = Math.min(parseInt(req.query.limit, 10) || 20, 100);
     const offset = parseInt(req.query.offset, 10) || 0;
+    const { direction = 'all', status = 'all' } = req.query;
+    if (!['all', 'sent', 'received', 'topup'].includes(direction) ||
+        !['all', 'posted', 'open', 'unsuccessful'].includes(status)) {
+      return res.status(400).json({ error: 'Invalid payment filters' });
+    }
 
     const result = await query(
       `SELECT * FROM ledger_entries
-       WHERE sender_id = $1 OR recipient_id = $1
+       WHERE (sender_id = $1 OR recipient_id = $1)
+         AND ($4 = 'all' OR ($4 = 'sent' AND sender_id = $1)
+              OR ($4 = 'received' AND type = 'payment' AND recipient_id = $1)
+              OR ($4 = 'topup' AND type = 'topup'))
+         AND ($5 = 'all' OR ($5 = 'posted' AND (status = 'settled' OR (type = 'topup' AND status = 'completed')))
+              OR ($5 = 'open' AND type = 'payment' AND (status IN ('pending','approved','processing')
+                  OR (status = 'completed' AND metadata->>'flow' = 'v2')))
+              OR ($5 = 'unsuccessful' AND status IN ('blocked','failed')))
        ORDER BY created_at DESC, id DESC
        LIMIT $2 OFFSET $3`,
-      [userId, limit, offset]
+      [userId, limit, offset, direction, status]
     );
 
     const payments = result.rows.map((entry) => ({

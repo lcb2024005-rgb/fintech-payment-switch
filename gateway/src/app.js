@@ -5,6 +5,7 @@
 // =============================================================================
 
 const express = require('express');
+const path = require('node:path');
 const cors = require('cors');
 const helmet = require('helmet');
 const morgan = require('morgan');
@@ -90,6 +91,9 @@ app.use((req, res, next) => {
 
 // Health & metrics (no auth required)
 app.use('/', healthRoutes);
+
+// The wallet uses same-origin API requests and locally hosted assets only.
+app.use(express.static(path.join(__dirname, '../public'), { cacheControl: false }));
 
 // Webhook routes (raw body parser, no standard JSON parsing)
 app.use('/api/v1/webhooks', webhookRoutes);

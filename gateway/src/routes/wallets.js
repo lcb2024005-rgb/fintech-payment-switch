@@ -12,6 +12,8 @@ const router = Router();
 // All wallet routes require authentication
 router.use(authenticate);
 
+router.get('/me/cash-flow', walletController.cashFlow);
+
 // Get wallet balance
 router.get('/:id', walletController.getBalance);
 
