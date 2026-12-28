@@ -1,6 +1,9 @@
 'use strict';
 
 const icons = {
+  ops: '<path d="M12 2 3 6v6q1 7 9 10 8-3 9-10V6Z"/><path d="m8 12 3 3 5-6"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l4 2"/>',
+  reverse: '<path d="m8 4-5 5 5 5M3 9h11a5 5 0 0 1 0 10H9"/>',
   grid: '<rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="3" width="7" height="7" rx="1.6"/><rect x="3" y="14" width="7" height="7" rx="1.6"/><rect x="14" y="14" width="7" height="7" rx="1.6"/>',
   transfer: '<path d="M3 7h17l-4-4m5 14H4l4 4M20 7l-4 4M4 17l4-4"/>',
   users: '<circle cx="9" cy="8" r="3.7"/><path d="M2 20v-1a6 5 0 0 1 6-5h2a6 5 0 0 1 6 5v1m0-15a3.5 3.5 0 0 1 0 6.5m2 3a5 5 0 0 1 4 5.5"/>',
@@ -38,7 +41,7 @@ const brand = '<span class="brand"><img width="35" height="35" src="mark.svg" al
 const caps = name => name.charAt(0).toUpperCase() + name.slice(1);
 const pages = { Overview: 'grid', Transactions: 'transfer', Recipients: 'users' };
 const filters = {
-  direction: { all: 'All types', sent: 'Sent', received: 'Received', topup: 'Top-up' },
+  direction: { all: 'All types', sent: 'Sent', received: 'Received', topup: 'Top-up', refund: 'Refund' },
   status: { all: 'All statuses', posted: 'Posted', open: 'In progress', unsuccessful: 'Unsuccessful' }
 };
 
@@ -58,9 +61,10 @@ function avatar(name, color = 0) {
 
 function shell() {
   const name = accountName();
+  const navigation = state.wallet?.operator ? { ...pages, Operations: 'ops' } : pages;
   return `<header><div class="wrap bar">
     <button data-page="Overview" aria-label="Switch home">${brand}</button>
-    <nav aria-label="Main">${Object.entries(pages).map(([page, symbol]) =>
+    <nav aria-label="Main">${Object.entries(navigation).map(([page, symbol]) =>
       `<button data-page="${page}" ${page === state.page ? 'aria-current="page"' : ''}>${icon(symbol)}${page}</button>`).join('')}</nav>
     <div class="account">
       <button class="mode" data-action="mode">${icon('flask', 15)}${client.demo ? 'Demo mode' : state.wallet?.provider === 'simulated' ? 'Simulator' : 'Test mode'}</button>
@@ -71,9 +75,11 @@ function shell() {
   </div></header>
   <main class="wrap">
     <div class="title"><h1>${state.page === 'Overview' ? 'Wallet overview' : state.page}</h1>
-      <div class="actions">${state.page === 'Recipients' ? `<button class="btn" data-action="add">${icon('plus')}Add recipient</button>` :
-        state.wallet?.topUpEnabled ? `<button class="btn" data-action="topup">${icon('plus')}Add money</button>` : ''}
-      ${state.wallet ? `<button class="btn primary" data-action="send">${icon('send')}Send money</button>` : ''}</div>
+      <div class="actions">${state.page === 'Operations' ? `<button class="btn" data-action="refresh">${icon('refresh')}Refresh</button>
+        <button class="btn primary" data-action="reconcile">${icon('transfer')}Reconcile ledger</button>` :
+        (state.page === 'Recipients' ? `<button class="btn" data-action="add">${icon('plus')}Add recipient</button>` :
+        state.wallet?.topUpEnabled ? `<button class="btn" data-action="topup">${icon('plus')}Add money</button>` : '')}
+      ${state.wallet && state.page !== 'Operations' ? `<button class="btn primary" data-action="send">${icon('send')}Send money</button>` : ''}</div>
     </div>
     <div id="content"></div>
   </main>`;
@@ -185,11 +191,11 @@ function rows(list) {
     <span>Date &amp; time</span><span>Status</span><span>Amount</span></div>` + list.map(p => {
     const { picture, name } = counterparty(p);
     const d = directionOf(p, client.user);
-    const arrow = { topup: 'plus', sent: 'send', received: 'receive' }[d];
+    const arrow = p.type === 'refund' ? 'reverse' : { topup: 'plus', sent: 'send', received: 'receive' }[d];
     const posted = statusGroup(p) === 'posted';
     return `<button class="row item" data-payment="${p.id}">
       <span class="person">${picture}<span>${esc(name)}</span></span>
-      <span class="type">${icon(arrow, 16)}${filters.direction[d]}</span>
+      <span class="type">${icon(arrow, 16)}${p.type === 'refund' ? 'Refund' : filters.direction[d]}</span>
       <time datetime="${esc(p.createdAt)}">${when(p.createdAt)}</time>
       ${badge(p)}
       <strong class="value ${d !== 'sent' && posted ? 'positive' : ''}">${posted ? (d === 'sent' ? '−' : '+') : ''}${money(p.amount)}</strong>

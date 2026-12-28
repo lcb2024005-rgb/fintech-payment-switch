@@ -1,6 +1,7 @@
 const { query } = require('../config/database');
 const { redis } = require('../config/redis');
 const { charge } = require('./charge');
+const { processRefund } = require('./refund');
 const config = require('../config');
 const logger = require('../utils/logger');
 
@@ -17,11 +18,13 @@ async function deliver(row) {
   let status = 'processed';
   let delay = 0;
   try {
-    if (row.event_type === 'charge') {
+    if (['charge', 'refund'].includes(row.event_type)) {
       // Never recreate an ambiguous charge beyond the provider's retry window.
       if (row.expired) {
         status = 'failed';
-        logger.error('Reconcile expired payment manually', { paymentId });
+        logger.error('Reconcile expired provider operation manually', { paymentId });
+      } else if (row.event_type === 'refund') {
+        await processRefund(paymentId);
       } else {
         await charge(paymentId);
       }
@@ -29,7 +32,7 @@ async function deliver(row) {
       const stream = streams[row.event_type];
       if (!stream) throw Error('Unknown event type');
       const pending = await query(
-        `SELECT 1 FROM ledger_entries WHERE payment_id=$1 AND status=$2 AND type='payment'
+          `SELECT 1 FROM ledger_entries WHERE payment_id=$1 AND status=$2 AND type IN ('payment','refund')
            AND metadata->>'flow'='v2'`, [paymentId, stream.expected]);
       if (pending.rowCount) {
         await redis.xadd(stream.name, '*', 'payment_id', paymentId);

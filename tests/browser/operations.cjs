@@ -1,0 +1,146 @@
+// Optional Chrome acceptance test. Run only against disposable PostgreSQL and Redis.
+const { chromium } = require('playwright-core');
+const { randomUUID } = require('node:crypto');
+const path = require('node:path');
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const root = path.resolve(__dirname, '../..');
+const gateway = require('node:module').createRequire(path.join(root, 'gateway/package.json'));
+const schema = 'browser_' + randomUUID().replaceAll('-', '');
+if (!process.env.TEST_DATABASE_URL || !process.env.TEST_REDIS_URL) throw Error('Set TEST_DATABASE_URL and TEST_REDIS_URL');
+Object.assign(process.env, {
+  DATABASE_URL: process.env.TEST_DATABASE_URL, REDIS_URL: process.env.TEST_REDIS_URL,
+  NODE_ENV:'test', PAYMENT_PROVIDER:'simulated', JWT_SECRET:randomUUID(), RATE_LIMIT_MAX_REQUESTS:'100',
+  PGOPTIONS:'-c search_path='+schema+',public', FRAUD_STREAM_NAME:schema+':fraud', LEDGER_STREAM_NAME:schema+':ledger'
+});
+const { pool } = gateway('./src/config/database');
+const { redis } = gateway('./src/config/redis');
+const gatewayApp = gateway('./src/app');
+const { processBatch } = gateway('./src/services/outboxDispatcher');
+const ledger = require('../../ledger-service/src/settlement');
+
+async function check() {
+  const server = gatewayApp.listen(0,'127.0.0.1');
+  let browser;
+  try {
+    await pool.query('CREATE SCHEMA '+schema);
+    for (const file of ['init.sql','migrations/003_operations.sql']) {
+      await pool.query(fs.readFileSync(path.join(root,'scripts',file),'utf8'));
+    }
+    browser = await chromium.launch({channel:'chrome',headless:true});
+    const page = await browser.newPage({viewport:{width:1360,height:800}});
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    page.setDefaultTimeout(8500);
+    const url = 'http://127.0.0.1:'+server.address().port+'/';
+    const click = selector => page.locator(selector).first().click();
+    const fill = (name, value) => page.locator('[name="'+name+'"]').fill(value);
+    const wait = selector => page.locator(selector).first().waitFor();
+    const close = () => page.keyboard.press('Escape');
+    const openOps = async () => { await click('nav [data-page=Operations]'); await wait('.queues'); };
+    const size = async width => {
+      await page.setViewportSize({width,height:850});
+      assert.ok(await page.evaluate(() => document.body.scrollWidth <= window.innerWidth));
+      if (process.env.SCREENSHOT_DIR) await page.screenshot({
+        path:path.resolve(process.env.SCREENSHOT_DIR,'operations-'+width+'.png'),fullPage:true
+      });
+    };
+    await page.goto(url+'#demo');
+    await openOps();
+    await page.evaluate(() => document.fonts.ready);
+    for (const width of [1360,960,820,390,320]) await size(width);
+    await click('[data-queue=blocked]');
+    await click('.case-row');
+    await click('[data-decision=review]');
+    await fill('reason','Checked locally');
+    await click('dialog form .primary');
+    await wait('.cases .empty');
+    await click('[data-queue=activity]');
+    await page.getByText('Checked locally').waitFor();
+    await click('[data-action=reconcile]');
+    await wait('.finding');
+    await close();
+    console.log('Demo queues, review, audit log and reconciliation passed at mobile width');
+
+    const register = async () => {
+      const credentials = { email:randomUUID().slice(0,8)+'@example.test', password:randomUUID() };
+      const res = await page.request.post(url+'api/v1/auth/register',{data:credentials});
+      assert.equal(res.status(),201);
+      return {...credentials,...(await res.json())};
+    };
+    const [payer,merchant,operator] = await Promise.all([register(),register(),register()]);
+    await pool.query('UPDATE users SET is_operator=true WHERE id=$1',[operator.user.id]);
+    const login = async user => {
+      await page.goto(url+'?session='+randomUUID());
+      await fill('email',user.email);
+      await fill('password',user.password);
+      await click('#auth button');
+      await wait('.sum');
+    };
+    const post = async (route,data) => {
+      const res = await page.request.post(url+'api/v1/'+route,{
+        headers:{Authorization:'Bearer '+payer.token, 'Idempotency-Key':randomUUID()},data
+      });
+      assert.ok(res.ok(),await res.text());
+      return res.json();
+    };
+    await post('wallets/'+payer.user.id+'/topup',{amount:'50.00'});
+    const { payment } = await post('payments',{recipientId:merchant.user.id,amount:'50.00'});
+    await pool.query("UPDATE ledger_entries SET status='approved',fraud_score=0 WHERE payment_id=$1",[payment.id]);
+    await gateway('./src/services/charge').charge(payment.id);
+    await ledger.settle({payment_id:payment.id});
+    const settleRefund = async () => {
+      const {rows:[refund]} = await pool.query("SELECT payment_id FROM ledger_entries WHERE type='refund' AND status='approved'");
+      assert.ok(refund);
+      await processBatch();
+      assert.ok(await ledger.settle(refund));
+    };
+    await login(merchant);
+    assert.equal(await page.locator('nav [data-page=Operations]').count(),0);
+    await click('.item');
+    await click('[data-case-action=refunds]');
+    await fill('amount','10.25');
+    await fill('reason','Partial return');
+    await click('dialog form .primary');
+    await wait('#detail .badge.open');
+    await settleRefund();
+    await wait('#detail .badge.posted');
+    await close();
+    await page.waitForFunction(()=>document.querySelector('.sum')?.textContent==='$39.75');
+    await login(payer);
+    await click('[data-payment="'+payment.id+'"]');
+    await click('[data-case-action=disputes]');
+    await fill('reason','Incorrect invoice <b>review</b>');
+    await click('dialog form .primary');
+    await page.getByText('Dispute opened').waitFor();
+    await page.setViewportSize({width:1280,height:800});
+    await login(operator);
+    await openOps();
+    await page.getByText('Incorrect invoice <b>review</b>').waitFor();
+    await click('.case-row');
+    await page.getByText('$39.75',{exact:true}).waitFor();
+    await click('[data-decision=approved]');
+    await fill('reason','Return the outstanding balance');
+    await click('dialog form .primary');
+    await wait('.cases .empty');
+    await settleRefund();
+    await click('[data-action=reconcile]');
+    await page.getByText(/All balances match/).waitFor();
+    await close();
+    await click('[data-queue=activity]');
+    await page.getByText('Return the outstanding balance').waitFor();
+    const balances = await pool.query('SELECT balance FROM wallets ORDER BY balance');
+    assert.deepEqual(balances.rows.map(w=>w.balance),['0.00','0.00','50.00']);
+    assert.deepEqual(errors,[]);
+    console.log('Gateway roles, partial refund, dispute, approval, activity, ledger and final balances passed');
+  } finally {
+    await browser?.close();
+    server.close();
+    await redis.del(process.env.FRAUD_STREAM_NAME,process.env.LEDGER_STREAM_NAME);
+    redis.disconnect();
+    await ledger.close();
+    await pool.query('DROP SCHEMA IF EXISTS '+schema+' CASCADE');
+    await pool.end();
+  }
+}
+check().catch(err=>{console.error(err); process.exitCode=1;});

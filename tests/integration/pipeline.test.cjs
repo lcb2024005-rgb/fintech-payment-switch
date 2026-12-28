@@ -57,6 +57,7 @@ test('HTTP → fraud worker → provider → ledger, with approved and blocked p
     assert.deepEqual(burst.map(res=>res.status).sort(), [200,200,429,429,429]);
     await pool.query('CREATE SCHEMA '+schema);
     await pool.query(fs.readFileSync(path.join(root,'scripts/init.sql'),'utf8'));
+    await pool.query(fs.readFileSync(path.join(root,'scripts/migrations/003_operations.sql'),'utf8'));
     for (const id of [sender,recipient]) {
       await pool.query("INSERT INTO users(id,email,password_hash) VALUES($1,$2,'unused')",[id,id+'@example.test']);
       await pool.query('INSERT INTO wallets(user_id,balance) VALUES($1,$2)',[id,id===sender?11000:0]);
@@ -89,12 +90,33 @@ test('HTTP → fraud worker → provider → ledger, with approved and blocked p
     assert.deepEqual(charges,process.env.PAYMENT_PROVIDER === 'simulated' ? [] : [1001]);
     const balances = await pool.query('SELECT balance FROM wallets WHERE user_id IN ($1,$2) ORDER BY balance',[sender,recipient]);
     assert.deepEqual(balances.rows.map(w=>w.balance),['10.01','10989.99']);
+    // Exercise a real compensating entry through the same dispatcher and consumer.
+    stripe.refunds.create = async params => ({
+      ...params, id:'re_pipeline', currency:'usd', status:'succeeded', livemode:false
+    });
+    const refund = await request(app).post('/api/v1/payments/'+ids[0]+'/refunds')
+      .set('Authorization','Bearer '+gateway('jsonwebtoken').sign({id:recipient},process.env.JWT_SECRET))
+      .set('Idempotency-Key',randomUUID()).send({amount:'10.01',reason:'Full return'});
+    assert.equal(refund.status,202,refund.text);
+    for (let i=0;i<60;i++) {
+      await processBatch();
+      const state = await pool.query('SELECT status FROM ledger_entries WHERE payment_id=$1',[refund.body.refund.id]);
+      if (state.rows[0].status==='settled') break;
+      await sleep(100);
+    }
+    const returned = await pool.query('SELECT balance FROM wallets WHERE user_id IN ($1,$2) ORDER BY balance',[sender,recipient]);
+    assert.deepEqual(returned.rows.map(w=>w.balance),['0.00','11000.00']);
+    // The fraud worker also emits a heartbeat when idle (5s blocking read).
+    for (let i=0;i<60 && !await redis.get(process.env.FRAUD_STREAM_NAME+':heartbeat');i++) await sleep(100);
+    const health = await gateway('./src/services/operations').snapshot();
+    assert.deepEqual(health.workers,{fraud:true,ledger:true});
   } finally {
     if (worker) worker.kill();
     await consumer.stop();
     await loop;
     await settlement.close();
-    await redis.del(process.env.FRAUD_STREAM_NAME,process.env.LEDGER_STREAM_NAME,process.env.DLQ_STREAM_NAME);
+    await redis.del(process.env.FRAUD_STREAM_NAME,process.env.LEDGER_STREAM_NAME,process.env.DLQ_STREAM_NAME,
+      process.env.FRAUD_STREAM_NAME+':heartbeat',process.env.LEDGER_STREAM_NAME+':heartbeat');
     redis.disconnect();
     await pool.query('DROP SCHEMA IF EXISTS '+schema+' CASCADE');
     await pool.end();

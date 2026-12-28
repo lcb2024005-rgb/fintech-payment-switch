@@ -128,6 +128,7 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - ./scripts/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./scripts/migrations/003_operations.sql:/docker-entrypoint-initdb.d/03-operations.sql:ro
     networks:
       - gateway-net
     restart: unless-stopped
@@ -164,6 +165,7 @@ services:
       - "127.0.0.1:9090:9090"
     volumes:
       - ./infra/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infra/monitoring/payment-alerts.yml:/etc/prometheus/payment-alerts.yml:ro
       - prometheus-data:/prometheus
     depends_on:
       - gateway

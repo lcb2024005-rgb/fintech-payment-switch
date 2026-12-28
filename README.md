@@ -40,6 +40,14 @@ For a **gateway-backed wallet**, follow [Quick start](#quick-start) and open [th
 
 Cash flow includes completed top-ups and settled transfers by posting date in UTC. Transaction rows show local creation times. Session tokens and recipient labels live in browser memory and clear on sign-out or reload. The simulator and Stripe test mode both use test funds.
 
+## Operations and refunds
+
+Open **Operations** in the local demo to explore disputes, fraud review, failed transfers, worker alerts, the activity log and ledger reconciliation. In the connected app, operators need an explicit database grant. Everyone starts with ordinary wallet access. See [setup, roles and alert response](docs/operations.md).
+
+![Operator queues with consumer status and a delayed payment alert](docs/operations-preview.png)
+
+From a settled payment receipt, the recipient can issue a full or partial refund. The sender can open one dispute for the outstanding amount. An independent operator can reject it or approve a refund of the remaining amount. Each return creates its own reservation, provider job and reversing settlement. The original payment stays settled.
+
 ## Architecture
 
 ```mermaid
@@ -133,7 +141,10 @@ All routes begin with `/api/v1`. Send the login token as `Authorization: Bearer 
 | POST `/auth/register`, `/auth/login` | Email and password authentication (rate-limited) |
 | POST `/auth/refresh` | Rotate a single-use refresh token |
 | POST `/payments` | Create a reservation; requires `Idempotency-Key` |
-| GET `/payments/:id`, `/payments?limit=20&offset=0` | View your payments. Optional list filters are `direction` (sent, received, topup) and `status` (posted, open, unsuccessful). Both default to all. |
+| GET `/payments/:id`, `/payments?limit=20&offset=0` | View your payments. Optional list filters are `direction` (sent, received, topup, refund) and `status` (posted, open, unsuccessful). Both default to all. |
+| POST `/payments/:id/refunds`, `/payments/:id/disputes` | Return funds as the recipient or open a case as the sender. Requires an idempotency key. |
+| GET `/admin/summary`, `/admin/cases`, `/admin/reconciliation` | Operator queues, consumer health and read-only ledger checks. |
+| POST `/admin/payments/:id/review`, `/admin/payments/:id/decision` | Record a review or resolve a dispute. Requires operator access and an idempotency key. |
 | GET `/wallets/me/cash-flow` | Daily incoming and outgoing USD totals for the signed-in user over the last 30 UTC dates. Days without movement are omitted. |
 | GET `/wallets/:id` | Posted and available balance for your own user or wallet ID |
 | POST `/wallets/:id/topup` | Simulated funding up to $100,000 (development and test only); requires `Idempotency-Key` |
@@ -213,11 +224,11 @@ docs/             Payment integrity review and upgrade notes
 
 ## Upgrading an existing database
 
-Earlier versions could move balances before fraud review and again at settlement. Read the [migration and incident notes](docs/payment-integrity.md#upgrading-an-existing-database) before pointing the new services at an old database.
+Apply [003_operations.sql](scripts/migrations/003_operations.sql) before starting the updated services on an existing v2 database. Fresh Compose volumes run this migration automatically. For older installations, read the [migration and incident notes](docs/payment-integrity.md#upgrading-an-existing-database) and [operations guide](docs/operations.md).
 
 ## Limitations
 
-This is a sandbox for studying payment correctness, not a production system. Refunds, disputes, partial captures, multi-currency, operator review queues and per-service database roles are not implemented. Maximum throughput and recovery from a full machine failure have not been measured; see [Verification](#verification) for the rates and container failures that were tested. The [integrity review](docs/payment-integrity.md#operating-limits-and-next-priorities) lists the next priorities.
+This sandbox uses test funds. Disputes are internal wallet cases. Issuer chargebacks, partial captures, multiple currencies, per-service database roles and external paging integrations are outside its scope. The [verification report](#verification) covers earlier throughput and recovery tests. The [integrity review](docs/payment-integrity.md#operating-limits-and-next-priorities) lists the next priorities.
 
 ## License
 

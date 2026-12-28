@@ -64,6 +64,7 @@ app.use((req, res, next) => {
 app.use('/api/v1/auth', ipBlocker);
 app.use('/api/v1/payments', ipBlocker);
 app.use('/api/v1/wallets', ipBlocker);
+app.use('/api/v1/admin', ipBlocker);
 
 // 5. HTTP request logging
 app.use(morgan('combined', {
@@ -106,6 +107,7 @@ app.use('/api/v1/payments', paymentRoutes);
 
 // Wallet routes (auth + idempotency)
 app.use('/api/v1/wallets', walletRoutes);
+app.use('/api/v1/admin', require('./routes/admin'));
 
 // =============================================================================
 // 404 Handler

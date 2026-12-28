@@ -1,0 +1,40 @@
+groups:
+  - name: payment-switch
+    rules:
+      - alert: PaymentWorkerDown
+        expr: payment_worker_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'No {{ $labels.worker }} consumer heartbeat'
+          description: Check Redis and worker logs. Restore processing before investigating delayed settlements.
+      - alert: PaymentStalled
+        expr: payment_stalled_total_current > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Payments or refunds outstanding for over 15 minutes
+          description: Inspect the stalled queue and provider evidence before retrying.
+      - alert: PaymentDispatchDelayed
+        expr: payment_outbox_oldest_due_seconds > 60
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Outbox dispatch is delayed
+      - alert: PaymentDeliveryFailed
+        expr: payment_quarantined_jobs > 0 or payment_dead_letters > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Inspect quarantined jobs and dead-letter streams
+      - alert: PaymentMonitoringUnavailable
+        expr: up{job=~"gateway|ai-engine"} == 0 or payment_redis_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Payment telemetry or Redis is unavailable

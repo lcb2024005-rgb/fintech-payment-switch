@@ -56,8 +56,16 @@ const getPayment = async (req, res, next) => {
     const userId = req.user.id;
 
     const result = await query(
-      `SELECT * FROM ledger_entries
-       WHERE payment_id = $1 AND (sender_id = $2 OR recipient_id = $2)`,
+      `SELECT e.*, d.status AS dispute, d.refund_id AS dispute_refund_id,
+         e.amount - totals.committed AS refundable, totals.posted AS refunded, totals.pending
+       FROM ledger_entries e LEFT JOIN payment_disputes d USING(payment_id)
+       CROSS JOIN LATERAL (
+         SELECT COALESCE(sum(amount),0) AS committed,
+           COALESCE(sum(amount) FILTER (WHERE status='settled'),0) AS posted,
+           COALESCE(bool_or(status <> 'settled'),false) AS pending
+         FROM ledger_entries WHERE original_payment_id=e.payment_id AND type='refund' AND status<>'failed'
+       ) totals
+       WHERE e.payment_id = $1 AND (e.sender_id = $2 OR e.recipient_id = $2)`,
       [id, userId]
     );
 
@@ -82,6 +90,11 @@ const getPayment = async (req, res, next) => {
         provider: entry.metadata?.provider,
         stripePaymentIntentId: entry.metadata?.provider === 'simulated' ? null : entry.stripe_payment_intent_id,
         description: entry.description,
+        originalPaymentId: entry.original_payment_id,
+        ...(entry.type === 'payment' && entry.status === 'settled' && entry.metadata?.flow === 'v2' ? {
+          refundable: entry.refundable, refunded: entry.refunded, refundPending: entry.pending,
+          dispute: entry.dispute, disputeRefundId: entry.dispute_refund_id,
+        } : {}),
         fraudScore: entry.fraud_score ? parseFloat(entry.fraud_score) : null,
         createdAt: entry.created_at,
       },
@@ -108,7 +121,7 @@ const listPayments = async (req, res, next) => {
     const limit = Math.min(parseInt(req.query.limit, 10) || 20, 100);
     const offset = parseInt(req.query.offset, 10) || 0;
     const { direction = 'all', status = 'all' } = req.query;
-    if (!['all', 'sent', 'received', 'topup'].includes(direction) ||
+    if (!['all', 'sent', 'received', 'topup', 'refund'].includes(direction) ||
         !['all', 'posted', 'open', 'unsuccessful'].includes(status)) {
       return res.status(400).json({ error: 'Invalid payment filters' });
     }
@@ -116,11 +129,12 @@ const listPayments = async (req, res, next) => {
     const result = await query(
       `SELECT * FROM ledger_entries
        WHERE (sender_id = $1 OR recipient_id = $1)
-         AND ($4 = 'all' OR ($4 = 'sent' AND sender_id = $1)
+         AND ($4 = 'all' OR ($4 = 'sent' AND type = 'payment' AND sender_id = $1)
               OR ($4 = 'received' AND type = 'payment' AND recipient_id = $1)
+              OR ($4 = 'refund' AND type = 'refund')
               OR ($4 = 'topup' AND type = 'topup'))
          AND ($5 = 'all' OR ($5 = 'posted' AND (status = 'settled' OR (type = 'topup' AND status = 'completed')))
-              OR ($5 = 'open' AND type = 'payment' AND (status IN ('pending','approved','processing')
+              OR ($5 = 'open' AND type IN ('payment','refund') AND (status IN ('pending','approved','processing')
                   OR (status = 'completed' AND metadata->>'flow' = 'v2')))
               OR ($5 = 'unsuccessful' AND status IN ('blocked','failed')))
        ORDER BY created_at DESC, id DESC

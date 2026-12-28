@@ -26,7 +26,8 @@ stripe.paymentIntents.create = async (params, options) => {
   return { ...params, amount_received: params.amount, id: 'pi_' + params.metadata.internal_payment_id, status: 'succeeded' };
 };
 const streams = [];
-const redis = { eval: async () => 1, get: async () => null, xadd: async (...args) => streams.push(args) };
+const redis = { eval: async () => 1, get: async () => null, xlen: async () => 0,
+  xadd: async (...args) => streams.push(args) };
 require.cache[gateway.resolve('./src/config/redis')] = { exports: { redis } };
 const app = gateway('./src/app');
 const [alice, bob, carol] = [randomUUID(), randomUUID(), randomUUID()];
@@ -40,6 +41,9 @@ before(async () => {
   const migration = fs.readFileSync(path.resolve(__dirname, '../../scripts/migrations/002_payment_integrity.sql'), 'utf8');
   await pool.query(migration);
   await pool.query(migration);
+  const operations = fs.readFileSync(path.resolve(__dirname, '../../scripts/migrations/003_operations.sql'), 'utf8');
+  await pool.query(operations);
+  await pool.query(operations);
   for (const id of [alice, bob, carol]) {
     await pool.query("INSERT INTO users(id,email,password_hash) VALUES($1,$2,'offline')", [id, id + '@example.test']);
     await pool.query('INSERT INTO wallets(user_id,balance) VALUES($1,$2)', [id, id === bob ? 0 : 100]);

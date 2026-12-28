@@ -1,0 +1,63 @@
+rule_files:
+  - payment-alerts.yml
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'payment_worker_up{worker="ledger"}'
+        values: '1 0 0 0 0 0 1 1 1'
+      - series: 'payment_worker_up{worker="fraud"}'
+        values: '1+0x8'
+      - series: 'payment_stalled_total_current'
+        values: '0 1 1 1 1 1 0 0 0'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PaymentWorkerDown
+        exp_alerts: []
+      - eval_time: 1m15s
+        alertname: PaymentWorkerDown
+        exp_alerts:
+          - exp_labels: {worker: ledger, severity: critical}
+            exp_annotations:
+              summary: No ledger consumer heartbeat
+              description: Check Redis and worker logs. Restore processing before investigating delayed settlements.
+      - eval_time: 1m15s
+        alertname: PaymentStalled
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: Payments or refunds outstanding for over 15 minutes
+              description: Inspect the stalled queue and provider evidence before retrying.
+      - eval_time: 2m
+        alertname: PaymentWorkerDown
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: PaymentStalled
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'payment_quarantined_jobs'
+        values: '1 1 1'
+      - series: 'payment_redis_up'
+        values: '0 0 0'
+      - series: 'payment_outbox_oldest_due_seconds'
+        values: '61 80 100'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PaymentDeliveryFailed
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: Inspect quarantined jobs and dead-letter streams
+      - eval_time: 2m
+        alertname: PaymentMonitoringUnavailable
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: Payment telemetry or Redis is unavailable
+      - eval_time: 2m
+        alertname: PaymentDispatchDelayed
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: Outbox dispatch is delayed

@@ -72,4 +72,20 @@ class Gateway {
   submit({ body, key }) {
     return this.api(body.recipientId ? '/payments' : '/wallets/' + this.user.id + '/topup', body, key);
   }
+
+  async operations(queue, offset) {
+    const [summary, { cases }] = await Promise.all([
+      this.api('/admin/summary'), this.api('/admin/cases?' + new URLSearchParams({ queue, offset }))
+    ]);
+    return { ...summary, cases };
+  }
+
+  reconcile() {
+    return this.api('/admin/reconciliation');
+  }
+
+  change(id, action, body, key) {
+    const path = ['review', 'decision'].includes(action) ? '/admin/payments/' : '/payments/';
+    return this.api(path + id + '/' + action, body, key);
+  }
 }

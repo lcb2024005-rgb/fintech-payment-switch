@@ -53,6 +53,12 @@ jobs:
         working-directory: ./ledger-service
         run: npm run lint
 
+      - name: Check Prometheus configuration and alert behavior
+        working-directory: ./infra/monitoring
+        run: |
+          docker run --rm -v "$PWD:/rules:ro" -w /rules --entrypoint /bin/promtool prom/prometheus:v3.1.0 check config prometheus.yml
+          docker run --rm -v "$PWD:/rules:ro" -w /rules --entrypoint /bin/promtool prom/prometheus:v3.1.0 test rules alerts.test.yml
+
       # Python linting
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -115,6 +121,7 @@ jobs:
       - name: Initialize database
         run: |
           PGPASSWORD=gateway_secret_password psql -v ON_ERROR_STOP=1 -h localhost -U gateway_user -d payments_db -f scripts/init.sql
+          PGPASSWORD=gateway_secret_password psql -v ON_ERROR_STOP=1 -h localhost -U gateway_user -d payments_db -f scripts/migrations/003_operations.sql
 
       # Node.js tests
       - name: Setup Node.js
@@ -172,7 +179,17 @@ jobs:
         env:
           TEST_DATABASE_URL: postgresql://gateway_user:gateway_secret_password@localhost:5432/payments_db
           TEST_REDIS_URL: redis://localhost:6379
-        run: npm --prefix gateway run test:pipeline
+        run: |
+          npm --prefix gateway run test:pipeline
+          TEST_PROVIDER=simulated npm --prefix gateway run test:pipeline
+
+      - name: Exercise merchant, payer and operator flows in Chrome
+        env:
+          TEST_DATABASE_URL: postgresql://gateway_user:gateway_secret_password@localhost:5432/payments_db
+          TEST_REDIS_URL: redis://localhost:6379
+        run: |
+          npm install --prefix tests/browser --no-save --ignore-scripts playwright-core@1.66.1
+          node tests/browser/operations.cjs
 
   # ── Build & Push Job ────────────────────────────────────────────────────
   build:

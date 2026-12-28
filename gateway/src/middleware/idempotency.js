@@ -19,7 +19,9 @@ async function transact(req, res, next, operation, work) {
   try {
     const raw = req.idempotencyKey;
     const key = 'v2:' + digest([req.user.id, operation, raw]);
-    const hash = digest(Object.entries(req.body).sort(([a], [b]) => a.localeCompare(b)));
+    const fields = Object.entries(req.body).sort(([a], [b]) => a.localeCompare(b));
+    // Resource-specific writes bind the key to the original payment as well as the body.
+    const hash = digest(req.params?.id && operation !== 'topup' ? [req.params.id.toLowerCase(), fields] : fields);
     client = await getClient();
     await client.query('BEGIN');
     const claim = await client.query(

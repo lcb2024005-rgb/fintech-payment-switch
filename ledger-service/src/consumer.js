@@ -88,6 +88,7 @@ const start = async () => {
         'STREAMS', stream, '>'
       );
 
+      await redis.set(stream + ':heartbeat', '1', 'EX', 45);
       if (!results) {
         continue; // Timeout — no messages, loop again
       }

@@ -14,6 +14,9 @@ global:
     cluster: "fintech-gateway"
     environment: "development"
 
+rule_files:
+  - "payment-alerts.yml"
+
 # ── Scrape Targets ────────────────────────────────────────────────────────────
 scrape_configs:
   # Node.js API Gateway

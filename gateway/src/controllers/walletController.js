@@ -31,6 +31,7 @@ const getBalance = async (req, res, next) => {
         balance: Number(wallet.balance),
         availableBalance: Number(wallet.available),
         topUpEnabled: ['development', 'test'].includes(config.env),
+        operator: req.user.is_operator === true,
         provider: config.provider,
         currency: wallet.currency,
         updatedAt: wallet.updated_at,

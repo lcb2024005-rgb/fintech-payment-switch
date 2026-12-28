@@ -52,7 +52,7 @@ function account(login = true, error = '') {
 function start(session) {
   dialog.close();
   client = session;
-  state = { page: 'Overview', range: 7, mask: false, status: 'all', direction: 'all', offset: 0 };
+  state = { page: 'Overview', queue: 'disputes', range: 7, mask: false, status: 'all', direction: 'all', offset: 0 };
   load();
 }
 
@@ -93,6 +93,10 @@ async function load(background = false) {
       update.history = await client.history({ ...state, limit: pageSize + 1 });
       if (current !== revision) return;
     }
+    if (state.page === 'Operations') {
+      update.operations = await client.operations(state.queue, state.offset);
+      if (current !== revision) return;
+    }
     if (background && (dialog.open || document.hidden ||
         Object.keys(update).every(k => JSON.stringify(update[k]) === JSON.stringify(state[k])))) {
       return scheduleRefresh(current, 15000);
@@ -104,8 +108,9 @@ async function load(background = false) {
         <section class="panel recent"><div class="section-head between"><h2>Recent transactions</h2>
           <button class="link" data-page="Transactions">View all ${icon('arrow',17)}</button></div>
           ${rows(state.payments)}</section>`,
-      Transactions: transactions, Recipients: recipients
+      Transactions: transactions, Recipients: recipients, Operations: operationsView
     }[state.page]();
+    if (state.page === 'Operations') return scheduleRefresh(current, 15000);
     const visible = state.page === 'Transactions' ? state.history : state.payments;
     if (state.page !== 'Recipients' && visible.some(p => statusGroup(p) === 'open')) {
       scheduleRefresh(current, 5000);
@@ -113,12 +118,14 @@ async function load(background = false) {
   } catch (err) {
     if (current !== revision) return;
     if (err.status === 401) return account(true, 'Session expired. Sign in again.');
-    if (background) {
+    if (background && state.page !== 'Operations') {
       notice('Unable to refresh. Retrying in 15 seconds.');
       return scheduleRefresh(current, 15000);
     }
+    if (err.status === 403 && state.page === 'Operations') return navigate('Overview');
     content.innerHTML = `<div class="panel empty" role="alert">${esc(err.message)}
       <button class="btn" data-action="refresh">Try again</button></div>`;
+    if (state.page === 'Operations') scheduleRefresh(current, 15000);
   }
 }
 
@@ -141,7 +148,7 @@ function modal(title, body) {
 
 function field(label, value, copy = false) {
   return `<div class="field"><span>${label}</span>${copy ?
-    `<button data-copy="${esc(value)}" title="Copy ${label}">${esc(value)}${icon('copy',16)}</button>` :
+    `<button type="button" data-copy="${esc(value)}" title="Copy ${label}">${esc(value)}${icon('copy',16)}</button>` :
     `<b>${esc(value)}</b>`}</div>`;
 }
 
@@ -285,7 +292,10 @@ async function details(id, initial) {
         ${field('Date', new Date(p.createdAt).toLocaleString('en-US'))}
         ${p.description ? field('Note', p.description) : ''}
         ${other ? field('Account ID', other, true) : ''}${field('Transaction ID', p.id, true)}
-        ${p.provider ? field('Provider', p.provider === 'simulated' ? 'Simulator' : 'Stripe test') : ''}`;
+        ${p.provider ? field('Provider', p.provider === 'simulated' ? 'Simulator' : 'Stripe test') : ''}
+        ${caseActions(p, d)}`;
+      const action = body.querySelector('[data-case-action]');
+      if (action) action.onclick = () => caseForm(p, action.dataset.caseAction);
       if (isOpen) {
         p = null;
         setTimeout(refresh, delay);
@@ -309,19 +319,25 @@ function navigate(page) {
 }
 
 const actions = {
+  reconcile: showReconciliation,
   login: () => account(), register: () => account(false), demo: () => start(new Demo()),
   profile, mode, close: () => dialog.close(), send: () => transfer(true), topup: () => transfer(false),
   reserved: () => modal('Reserved funds', '<p>Outgoing payments under review or awaiting settlement reduce the amount you can spend. When a transfer is blocked or fails, the reservation is released.</p>'),
   add: addRecipient, refresh: load, reset: () => navigate('Transactions'),
-  prev: () => { state.offset -= pageSize; load(); },
-  next: () => { state.offset += pageSize; load(); }
+  prev: () => { state.offset -= state.page === 'Operations' ? 20 : pageSize; load(); },
+  next: () => { state.offset += state.page === 'Operations' ? 20 : pageSize; load(); }
 };
 
 document.addEventListener('click', async e => {
   const button = e.target.closest('button');
   if (!button || busy) return;
   const { page, action, payment, send, copy } = button.dataset;
-  if (page) navigate(page);
+  if (button.dataset.queue) {
+    state.queue = button.dataset.queue;
+    state.offset = 0;
+    load();
+  } else if (button.dataset.caseIndex) openCase(state.operations.cases[Number(button.dataset.caseIndex)]);
+  else if (page) navigate(page);
   else if (payment) details(payment);
   else if (send) transfer(true, { recipientId: send });
   else if (copy) {

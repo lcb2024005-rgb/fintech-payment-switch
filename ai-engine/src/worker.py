@@ -102,6 +102,7 @@ class FraudStreamWorker:
                     block=5000,
                 )
 
+                await self.redis.set(f"{self.stream_name}:heartbeat", "1", ex=45)
                 if not messages:
                     continue
 
