@@ -31,7 +31,9 @@ The [payment integrity review](docs/payment-integrity.md) records the original d
 
 ![Switch wallet dashboard showing sample balances, cash flow and transaction status](docs/wallet-preview.png)
 
-Open [gateway/public/index.html](gateway/public/index.html) locally in a browser for a **demo wallet**. The sample data and transfers stay in that tab and reset on reload. This view works without Docker, Node or a network connection.
+**[Open the live demo](https://lcb2024005-rgb.github.io/fintech-payment-switch/)**. It runs in your browser with sample data and has no gateway behind it.
+
+Or open [gateway/public/index.html](gateway/public/index.html) locally in a browser for a **demo wallet**. The sample data and transfers stay in that tab and reset on reload. This view works without Docker, Node or a network connection.
 
 For a **gateway-backed wallet**, follow [Quick start](#quick-start) and open [the local gateway](http://127.0.0.1:3000/). Sign in as `alice@fintech.test` with `password123` after seeding, or register a new account and use **Add money** in development. The gateway serves the frontend directly from `gateway/public`. No separate build or CORS configuration is needed.
 
@@ -196,6 +198,15 @@ npm.cmd --prefix gateway run test:integration
 npm.cmd --prefix gateway run test:pipeline
 ```
 
+To run the provider flow against Stripe's real test API, put your own `sk_test_` key in the untracked `.env`, then:
+
+```powershell
+$env:REPORT = 'docs/verification/stripe-test-mode.md'
+node tests/stripe/test_mode.cjs
+```
+
+It covers a successful charge, a retried charge, a decline, partial and delayed refunds, and a Stripe event body. The report contains no keys or Stripe object IDs. Results have not been published yet.
+
 Python must be available as `python` or through the `PYTHON` environment variable. The optional `k6 run tests/load/payment_stress_test.js` script measures acceptance throughput on a local simulated stack; check settlement lag and run the reconciler after the queue drains.
 
 ## Verification
@@ -211,7 +222,7 @@ Measured locally on Windows with Docker Desktop, PostgreSQL 15 and Redis 7, usin
 | Spike | 1,500 payments accepted during 30 seconds at 50/s |
 | One-hour soak | 18,000 payments settled at 5/s. HTTP p95 was 17.19 ms and settlement p95 was 1.50 s |
 
-These runs show behavior at the tested rates, not maximum capacity. Stripe was stubbed, and 51 high-severity package findings remain in the fraud engine image. The [evidence archive](docs/verification/windows-evidence.zip) holds the raw receipts, including failed and excluded runs.
+These runs show behavior at the tested rates, not maximum capacity. Stripe was stubbed. The fraud engine image then had 51 high-severity package findings. It has since moved from Debian to Wolfi: on 2026-12-29 Trivy 0.77.0 reported no findings for any of the three service images. CI now fails on fixable high or critical findings. Trivy reads package metadata, so it does not inspect native libraries bundled inside Python wheels. The [evidence archive](docs/verification/windows-evidence.zip) holds the raw receipts, including failed and excluded runs.
 
 ## Project layout
 

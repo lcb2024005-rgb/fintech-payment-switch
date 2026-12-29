@@ -191,11 +191,28 @@ jobs:
           npm install --prefix tests/browser --no-save --ignore-scripts playwright-core@1.66.1
           node tests/browser/operations.cjs
 
+  # ── Image Scan Job ──────────────────────────────────────────────────────
+  scan:
+    name: Scan Images
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Unfixed advisories are left out because nobody can act on them here.
+      - name: Fail on fixable high or critical findings
+        run: |
+          for service in gateway ledger-service ai-engine; do
+            docker build -q -t "scan/$service" "$service"
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy:/root/.cache \
+              aquasec/trivy:0.77.0 image -q --scanners vuln --ignore-unfixed \
+              --severity HIGH,CRITICAL --exit-code 1 "scan/$service"
+          done
+
   # ── Build & Push Job ────────────────────────────────────────────────────
   build:
     name: Build & Push Docker Images
     runs-on: ubuntu-latest
-    needs: test
+    needs: [test, scan]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
 
     permissions:

@@ -3,7 +3,8 @@
 const app = document.querySelector('#app');
 const dialog = document.querySelector('#dialog');
 const toast = document.querySelector('#toast');
-const standalone = location.protocol === 'file:';
+// The hosted demo has no gateway behind it. scripts/build_demo.sh adds the marker.
+const standalone = location.protocol === 'file:' || !!document.querySelector('meta[name="switch-demo"]');
 const pageSize = 12;
 let client, state, revision = 0, dialogVersion = 0, toastTimer, pollTimer, busy = false;
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
