@@ -77,9 +77,9 @@ async function check() {
       await click('#auth button');
       await wait('.sum');
     };
-    const post = async (route,data) => {
+    const post = async (route,data,user=payer) => {
       const res = await page.request.post(url+'api/v1/'+route,{
-        headers:{Authorization:'Bearer '+payer.token, 'Idempotency-Key':randomUUID()},data
+        headers:{Authorization:'Bearer '+user.token, 'Idempotency-Key':randomUUID()},data
       });
       assert.ok(res.ok(),await res.text());
       return res.json();
@@ -99,10 +99,24 @@ async function check() {
     assert.equal(await page.locator('nav [data-page=Operations]').count(),0);
     await click('.item');
     await click('[data-case-action=refunds]');
-    await fill('amount','10.25');
+    // A lost reply is retried unchanged. Once the gateway rejects it, edits must be sent.
+    const attempts = [];
+    await page.route('**/refunds', route => {
+      attempts.push(JSON.parse(route.request().postData()).amount);
+      if (attempts.length === 1) return route.abort();
+      if (attempts.length === 2) return route.fulfill({status:422,json:{error:'Insufficient available funds for refund'}});
+      return route.continue();
+    });
+    await fill('amount','20.00');
     await fill('reason','Partial return');
     await click('dialog form .primary');
+    await page.getByText(/Confirmation unavailable/).waitFor();
+    await click('dialog form .primary');
+    await page.getByText(/Insufficient available funds/).waitFor();
+    await fill('amount','10.25');
+    await click('dialog form .primary');
     await wait('#detail .badge.open');
+    assert.deepEqual(attempts,['20.00','20.00','10.25']);
     await settleRefund();
     await wait('#detail .badge.posted');
     await close();
@@ -131,6 +145,18 @@ async function check() {
     await page.getByText('Return the outstanding balance').waitFor();
     const balances = await pool.query('SELECT balance FROM wallets ORDER BY balance');
     assert.deepEqual(balances.rows.map(w=>w.balance),['0.00','0.00','50.00']);
+    // Funds that arrive while another page is open can be spent straight away.
+    await click('nav [data-page=Recipients]');
+    await wait('.contacts');
+    await post('wallets/'+operator.user.id+'/topup',{amount:'5.00'},operator);
+    await click('[data-action=send]');
+    await page.getByText('Available $5.00').waitFor();
+    await close();
+    const revoked = page.waitForResponse('**/auth/logout');
+    await click('[data-action=profile]');
+    await click('dialog [data-action=login]');
+    assert.equal((await revoked).status(),200);
+    await wait('#auth');
     assert.deepEqual(errors,[]);
     console.log('Gateway roles, partial refund, dispute, approval, activity, ledger and final balances passed');
   } finally {

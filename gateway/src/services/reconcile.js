@@ -38,7 +38,7 @@ async function reconcile(db) {
       GROUP BY s.payment_id,s.amount HAVING SUM(r.amount)>s.amount
       UNION ALL
       SELECT 'stalled payment',payment_id,NULL,NULL FROM ledger_entries
-      WHERE type IN ('payment','refund') AND status IN ('pending','approved','processing','completed')
+      WHERE type IN ('payment','refund') AND metadata->>'flow'='v2' AND status IN ('pending','approved','processing','completed')
         AND created_at<NOW()-INTERVAL '15 minutes'
       UNION ALL
       SELECT 'failed outbox event',id,NULL,NULL FROM outbox_events WHERE status='failed'

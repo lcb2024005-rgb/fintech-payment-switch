@@ -71,7 +71,7 @@ class FraudStreamWorker:
             try:
                 await self.connect()
                 break
-            except aioredis.ConnectionError:
+            except (aioredis.ConnectionError, aioredis.TimeoutError):
                 logger.warning("Waiting for Redis before starting the worker")
                 await asyncio.sleep(2)
 
@@ -112,7 +112,11 @@ class FraudStreamWorker:
 
             except aioredis.ResponseError as e:
                 if "NOGROUP" in str(e):
-                    await self.connect()
+                    try:
+                        await self.connect()
+                    except (aioredis.ConnectionError, aioredis.TimeoutError) as err:
+                        logger.error("Could not recreate the consumer group: %s", err)
+                        await asyncio.sleep(1)
                 else:
                     logger.error("Redis error: %s", e)
                     await asyncio.sleep(1)
@@ -133,8 +137,9 @@ class FraudStreamWorker:
             if transaction is not None:
                 result = await score_transaction(transaction)
                 status = "blocked" if result.is_fraudulent else "approved"
-                changed = await update_transaction_status(payment_id, status, result.score)
-                if settings.auto_block_ip and changed and status == "blocked" and transaction.ip != "unknown":
+                decision = await update_transaction_status(payment_id, status, result.score)
+                # Reaching a spending limit is not evidence against the address.
+                if settings.auto_block_ip and decision == "blocked" and result.is_fraudulent and transaction.ip != "unknown":
                     await self.redis.set(f"block:ip:{transaction.ip}", "1", ex=settings.block_ttl)
             await self.redis.xack(self.stream_name, self.group_name, message_id)
             await self.redis.xdel(self.stream_name, message_id)

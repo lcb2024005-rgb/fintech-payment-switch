@@ -64,6 +64,8 @@ class Demo {
     add(32 * 1440, null, (2518050 - this.postedCents()) / 100, 'Opening balance');
   }
 
+  signOut() {}
+
   postedCents() {
     return this.entries.reduce((sum, p) => statusGroup(p) !== 'posted' ? sum :
       sum + (p.recipientId === this.user.id ? 1 : -1) * Math.round(p.amount * 100), 0);

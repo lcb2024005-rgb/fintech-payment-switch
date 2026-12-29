@@ -3,6 +3,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
+import pytest
+import redis.asyncio as aioredis
+
 from src.schemas.transaction import TransactionInput
 from src.services.scorer import score_transaction
 from src.worker import FraudStreamWorker
@@ -45,3 +48,37 @@ def test_duplicate_approval_does_not_enqueue_from_redis():
     update.assert_awaited_once_with(payment_id, "approved", 0.1)
     worker.redis.xadd.assert_not_awaited()
     worker.redis.xack.assert_awaited_once()
+
+
+@pytest.mark.parametrize("error", [aioredis.ConnectionError, aioredis.TimeoutError])
+def test_startup_waits_for_an_unreachable_redis(error):
+    worker = FraudStreamWorker()
+    with patch.object(worker, "connect", AsyncMock(side_effect=[error("down"), asyncio.CancelledError])) as connect, \
+         patch("src.worker.asyncio.sleep", AsyncMock()), \
+         pytest.raises(asyncio.CancelledError):
+        asyncio.run(worker.start())
+    assert connect.await_count == 2
+
+
+def test_consumer_survives_losing_redis_while_recreating_its_group():
+    worker = FraudStreamWorker()
+    worker.redis = AsyncMock()
+    worker.redis.xautoclaim.side_effect = [aioredis.ResponseError("NOGROUP missing"), asyncio.CancelledError]
+    with patch.object(worker, "connect", AsyncMock(side_effect=[None, aioredis.ConnectionError("down")])), \
+         patch("src.worker.init_db_pool", AsyncMock()), \
+         patch("src.worker.asyncio.sleep", AsyncMock()), \
+         pytest.raises(asyncio.CancelledError):
+        asyncio.run(worker.start())
+    assert worker.redis.xautoclaim.await_count == 2
+
+
+@pytest.mark.parametrize("fraudulent, banned", [(True, True), (False, False)])
+def test_only_a_fraud_score_can_ban_an_address(fraudulent, banned):
+    worker = FraudStreamWorker()
+    worker.redis = AsyncMock()
+    with patch("src.worker.pending_payment", return_value=SimpleNamespace(ip="203.0.113.8")), \
+         patch("src.worker.score_transaction", return_value=SimpleNamespace(is_fraudulent=fraudulent, score=0.1)), \
+         patch("src.worker.update_transaction_status", return_value="blocked"), \
+         patch("src.worker.settings.auto_block_ip", True):
+        asyncio.run(worker._process_message("4-0", {"payment_id": str(uuid4())}))
+    assert worker.redis.set.await_count == int(banned)

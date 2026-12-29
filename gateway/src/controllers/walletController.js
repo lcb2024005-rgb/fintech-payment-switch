@@ -83,7 +83,7 @@ async function cashFlow(req, res, next) {
   try {
     const { rows } = await query(
       `WITH bounds AS (
-         SELECT ((now() AT TIME ZONE 'UTC')::date - 29) AT TIME ZONE 'UTC' AS since
+         SELECT ((now() AT TIME ZONE 'UTC')::date - 29)::timestamp AT TIME ZONE 'UTC' AS since
        ), movements AS (
          SELECT settled_at AS posted, recipient_id = $1 AS incoming, amount
          FROM settlements, bounds

@@ -45,7 +45,7 @@ router.get('/cases', async (req, res, next) => {
     const { rows } = await query(
       `SELECT e.payment_id AS id, e.type, e.status, e.sender_id AS "senderId", e.recipient_id AS "recipientId",
         e.amount,e.fraud_score AS score,e.original_payment_id AS "originalPaymentId",
-        e.metadata->>'provider' AS provider, coalesce(d.opened_at,e.created_at) AS "createdAt",
+        e.metadata->>'provider' AS provider, e.metadata->>'blockReason' AS "blockReason", coalesce(d.opened_at,e.created_at) AS "createdAt",
         d.reason, e.amount - coalesce((SELECT sum(amount) FROM ledger_entries r
           WHERE r.original_payment_id=e.payment_id AND r.status<>'failed'),0) AS remaining
        FROM ledger_entries e

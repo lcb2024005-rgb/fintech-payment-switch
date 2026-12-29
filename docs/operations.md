@@ -32,7 +32,7 @@ Reopen **Overview** to update navigation. The gateway reads the role on every au
 - Recipients open a settled payment and choose **Issue refund**. Each return can be as small as $0.01. The original payment is locked while summing previous returns. Outstanding and posted refunds count toward the cap.
 - Senders can open one dispute per settled payment with a remaining balance. A refund in progress must finish first. Opening a case records the request without reserving money. Direct refunds pause while a dispute is open.
 - An operator records a reason to approve or reject. Approval reserves the remaining amount in the recipient's wallet. Insufficient available funds leave the case open. Rejection leaves the balance unchanged. The activity log retains decisions, actor IDs and linked return IDs.
-- The dispatcher submits a refund against the original provider intent. A stable key protects retries. Responses must match the amount, currency, intent and refund metadata. A pending provider ID is polled. A confirmed failure releases the hold and reopens an approved dispute. An unclear outcome retains the hold. Jobs older than 23 hours are quarantined for investigation.
+- The dispatcher submits a refund against the original provider intent. A stable key protects retries. Responses must match the amount, currency, intent and refund metadata. A pending provider ID is polled. A confirmed failure releases the hold and reopens an approved dispute. An unclear outcome retains the hold. Jobs older than 23 hours without a provider reference are quarantined for investigation. Jobs with a reference keep polling, because reading a result cannot repeat it.
 - Provider success queues the ledger. The ledger independently checks the original settlement, reversed identities and cumulative cap. Its transaction posts one debit, one credit and one new settlement. The original payment remains settled. Review the separate refund receipt to check posting.
 - Cases here cover wallet disputes only. They do not manage bank chargebacks. Stripe support uses the [test refund API](https://docs.stripe.com/api/refunds/create). Test doubles cover CI. No live credentials are supported.
 
@@ -48,6 +48,7 @@ Use the gateway prefix `/api/v1` and a bearer token. Each write needs a fresh `I
 | GET `/admin/cases?queue=disputes&offset=0` | Select disputes, blocked, failed, stalled or activity. The first 20 entries form a page. A 21st indicates another page. |
 | POST `/admin/payments/:id/review` | Acknowledge a blocked or failed entry once. This cannot replay payments, release reservations or change a fraud decision. |
 | POST `/admin/payments/:id/decision` | Set `decision` to `approved` or `rejected`. Approval includes a refund ID. |
+| GET `/admin/cases` fields | `blockReason` is `fraud_score` or `hourly_limit` for payments blocked by this version. Earlier blocks omit it. |
 | GET `/admin/reconciliation` | Run the same read-only snapshot as the CLI. Returns a count and up to 100 findings. |
 
 ## Alerts and response

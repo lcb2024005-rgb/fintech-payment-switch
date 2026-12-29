@@ -18,7 +18,7 @@ Object.assign(process.env, {
   NODE_ENV:'test', PAYMENT_PROVIDER:process.env.TEST_PROVIDER || 'stripe-test', DATABASE_URL:TEST_DATABASE_URL, REDIS_URL:TEST_REDIS_URL,
   PGOPTIONS:'-c search_path='+schema+',public', LEDGER_BLOCK_MS:'250',
   FRAUD_STREAM_NAME:schema+':fraud', LEDGER_STREAM_NAME:schema+':ledger',
-  DLQ_STREAM_NAME:schema+':dlq', AUTO_BLOCK_IP:'false', FALLBACK_THRESHOLD:'0.55',
+  DLQ_STREAM_NAME:schema+':dlq', AUTO_BLOCK_IP:'false', HOURLY_SEND_LIMIT:'10000', FALLBACK_THRESHOLD:'0.55',
   JWT_SECRET:randomUUID(), STRIPE_SECRET_KEY:'sk_test_offline',
 });
 if (process.env.TEST_REDIS_EMULATOR === '1') {
@@ -40,7 +40,7 @@ const app = gateway('./src/app');
 const request = gateway('supertest');
 const stripe = gateway('./src/config/stripe');
 
-test('HTTP → fraud worker → provider → ledger, with approved and blocked payments', {timeout:40000}, async () => {
+test('HTTP → fraud worker → provider → ledger, with approved and blocked payments', {timeout:60000}, async () => {
   const sender = randomUUID(), recipient = randomUUID();
   const token = gateway('jsonwebtoken').sign({id:sender},process.env.JWT_SECRET);
   const charges = [];
@@ -106,6 +106,36 @@ test('HTTP → fraud worker → provider → ledger, with approved and blocked p
     }
     const returned = await pool.query('SELECT balance FROM wallets WHERE user_id IN ($1,$2) ORDER BY balance',[sender,recipient]);
     assert.deepEqual(returned.rows.map(w=>w.balance),['0.00','11000.00']);
+    // Each part passes scoring alone. Together with the first $10.01 they exceed the
+    // hourly limit, so only one can be approved, in whichever order they are decided.
+    stripe.paymentIntents.create = async params =>
+      ({...params, amount_received:params.amount, id:'pi_'+params.metadata.internal_payment_id, status:'succeeded'});
+    const send = async amount => {
+      const r = await request(app).post('/api/v1/payments').set('Authorization','Bearer '+token)
+        .set('Idempotency-Key',randomUUID()).send({recipientId:recipient,amount});
+      assert.equal(r.status,201,r.text);
+      return r.body.payment.id;
+    };
+    const parts = await Promise.all([send('5100.10'),send('5100.20')]);
+    const settled = async (list, expected) => {
+      let rows;
+      for (let i=0;i<100;i++) {
+        await processBatch();
+        ({rows} = await pool.query('SELECT payment_id,status,metadata FROM ledger_entries WHERE payment_id=ANY($1)',[list]));
+        if (rows.map(r=>r.status).sort().join() === expected) return rows;
+        await sleep(100);
+      }
+      assert.fail('Unexpected states: '+rows.map(r=>r.status));
+    };
+    const outcome = await settled(parts,'blocked,settled');
+    const stopped = outcome.find(r=>r.status==='blocked');
+    assert.equal(stopped.metadata.blockReason,'hourly_limit');
+    const view = await request(app).get('/api/v1/payments/'+stopped.payment_id).set('Authorization','Bearer '+token);
+    assert.equal(view.body.payment.blockReason,'hourly_limit');
+    // A blocked part does not use up the allowance.
+    await settled([await send('20.00')],'settled');
+    const scored = await pool.query("SELECT metadata->>'blockReason' AS reason FROM ledger_entries WHERE payment_id=$1",[ids[1]]);
+    assert.equal(scored.rows[0].reason,'fraud_score');
     // The fraud worker also emits a heartbeat when idle (5s blocking read).
     for (let i=0;i<60 && !await redis.get(process.env.FRAUD_STREAM_NAME+':heartbeat');i++) await sleep(100);
     const health = await gateway('./src/services/operations').snapshot();

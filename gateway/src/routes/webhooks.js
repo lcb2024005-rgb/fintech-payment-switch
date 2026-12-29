@@ -14,7 +14,7 @@ const router = Router();
 // Stripe webhook — raw body required for HMAC signature verification
 router.post(
   '/stripe',
-  express.raw({ type: 'application/json' }),
+  express.raw({ type: 'application/json', limit: '256kb' }),
   webhookController.handleStripe
 );
 

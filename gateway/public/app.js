@@ -16,6 +16,7 @@ function notice(text) {
 
 function account(login = true, error = '') {
   ++revision;
+  client?.signOut();
   client = state = null;
   clearTimeout(pollTimer);
   dialog.close();
@@ -200,13 +201,28 @@ function addRecipient() {
   });
 }
 
+const spendable = () => state.mask ? 'Minimum payment $0.50' : 'Available ' + money(state.wallet.availableBalance);
+
+// Other pages keep the wallet from the last overview. Read it again before
+// checking an amount, so money received since then can be spent.
+async function refreshSpendable() {
+  const session = client;
+  const version = dialogVersion;
+  try {
+    const { wallet } = await session.overview();
+    if (session !== client) return;
+    state.wallet = wallet;
+    if (dialog.open && version === dialogVersion) dialog.querySelector('#spendable').textContent = spendable();
+  } catch { /* The gateway checks the balance again when the payment is submitted. */ }
+}
+
 function transfer(sending, draft = {}) {
   const saved = client.contacts.size ? `<label>Recipient<select name="saved">${options(
     { '': 'Enter account ID', ...Object.fromEntries(client.contacts) }, draft.recipientId)}</select></label>` : '';
   formModal(sending ? 'Send money' : 'Add money', `
     ${sending ? saved + accountInput(draft.recipientId) : '<small>Simulated top-up · No real money will be charged.</small>'}
     <label>Amount (USD)<input name="amount" inputmode="decimal" placeholder="0.00" required value="${esc(draft.amount)}"></label>
-    <small>${sending ? (state.mask ? 'Minimum payment $0.50' : 'Available ' + money(state.wallet.availableBalance)) : 'Maximum $100,000 per top-up'}</small>
+    <small id="spendable">${sending ? spendable() : 'Maximum $100,000 per top-up'}</small>
     ${sending ? `<label>Note (optional)<input name="description" maxlength="500" placeholder="What’s this for?" value="${esc(draft.description)}"></label>` : ''}`,
   sending ? 'Review payment' : 'Review top-up', form => {
     const value = form.elements.amount.value.trim();
@@ -219,6 +235,7 @@ function transfer(sending, draft = {}) {
     if (sending) Object.assign(body, { recipientId: recipientId(form), description: form.elements.description.value.trim() });
     review(body);
   });
+  if (sending) refreshSpendable();
   const { saved: pick, recipientId: id } = dialog.querySelector('form').elements;
   if (pick) {
     pick.onchange = () => { id.value = pick.value; };
@@ -283,7 +300,8 @@ async function details(id, initial) {
       const message = {
         open: d === 'sent' ? 'Funds are reserved until review and settlement finish.' : 'Funds have not posted yet.',
         posted: d === 'sent' ? 'The recipient received this payment.' : 'Funds posted to your wallet.',
-        unsuccessful: 'No funds were transferred.',
+        unsuccessful: p.blockReason === 'hourly_limit' ?
+          'Hourly send limit reached. No funds were transferred. Try again later.' : 'No funds were transferred.',
         historical: 'This historical transaction has no confirmed posting status.'
       }[statusGroup(p)];
       const body = dialog.querySelector('#detail');

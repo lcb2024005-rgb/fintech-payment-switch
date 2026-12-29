@@ -61,24 +61,50 @@ async def pending_payment(payment_id: str):
                             currency=row[3], ip=row[4] or "unknown", timestamp=float(row[5]))
 
 
-async def update_transaction_status(payment_id: str, status: str, fraud_score: float) -> bool:
-    """Commit a single decision and any follow-up work before acknowledging Redis."""
+async def update_transaction_status(payment_id: str, status: str, fraud_score: float) -> Optional[str]:
+    """Commit a single decision and any follow-up work before acknowledging Redis.
+
+    Returns the recorded status, or None if another delivery already decided the
+    payment. An approval becomes a block when it would take the sender past the
+    hourly limit. Scoring sees one payment at a time, so it cannot notice a large
+    transfer that was split into parts.
+    """
     if status not in ("approved", "blocked") or not 0 <= fraud_score <= 1:
         raise ValueError("Invalid fraud decision")
+    reason = "fraud_score" if status == "blocked" else None
     async with _pool.connection() as conn:
+        if status == "approved" and settings.hourly_send_limit > 0:
+            # Decide one payment per sender at a time, or parallel workers could each
+            # approve a part without seeing the other. The next statement gets a
+            # fresh snapshot, so it includes decisions committed during the wait.
+            await conn.execute(
+                """SELECT 1 FROM wallets WHERE user_id=(
+                     SELECT sender_id FROM ledger_entries WHERE payment_id=%s) FOR UPDATE""",
+                (payment_id,))
+            result = await conn.execute(
+                """SELECT 1 FROM ledger_entries p JOIN ledger_entries e ON e.sender_id=p.sender_id
+                   WHERE p.payment_id=%s AND e.payment_id<>p.payment_id
+                     AND e.type='payment' AND e.metadata->>'flow'='v2'
+                     AND e.status IN ('approved','processing','completed','settled')
+                     AND e.created_at > p.created_at - interval '1 hour'
+                   GROUP BY p.amount HAVING sum(e.amount) + p.amount > %s""",
+                (payment_id, settings.hourly_send_limit))
+            if await result.fetchone():
+                status, reason = "blocked", "hourly_limit"
         result = await conn.execute(
-            """UPDATE ledger_entries SET status=%s, fraud_score=%s
+            """UPDATE ledger_entries SET status=%s, fraud_score=%s,
+                 metadata=metadata || jsonb_strip_nulls(jsonb_build_object('blockReason', %s::text))
                WHERE payment_id=%s AND type='payment' AND metadata->>'flow'='v2'
                  AND status='pending' RETURNING payment_id""",
-            (status, round(fraud_score, 3), payment_id))
+            (status, round(fraud_score, 3), reason, payment_id))
         if not await result.fetchone():
-            return False  # concurrent delivery already decided the payment
+            return None  # concurrent delivery already decided the payment
         if status == "approved":
             await conn.execute(
                 """INSERT INTO outbox_events(event_type,payload)
                    VALUES ('charge', jsonb_build_object('paymentId', %s::text))""",
                 (payment_id,))
-    return True
+    return status
 
 
 async def healthy() -> bool:

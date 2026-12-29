@@ -95,4 +95,17 @@ async function refresh(req, res, next) {
   }
 }
 
-module.exports = { register, login, refresh };
+// Possession of the token is the authorization. Unknown or already revoked values
+// get the same reply, so the call is repeatable and reveals nothing.
+async function logout(req, res, next) {
+  const value = req.body?.refreshToken;
+  if (typeof value !== 'string' || !value) return res.status(400).json({ error: 'Missing refresh token' });
+  try {
+    await query('UPDATE refresh_tokens SET revoked=TRUE WHERE token_hash=$1 AND NOT revoked', [hash(value)]);
+    return res.json({ message: 'Signed out' });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+module.exports = { register, login, refresh, logout };

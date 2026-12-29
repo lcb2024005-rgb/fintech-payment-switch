@@ -71,8 +71,12 @@ app.use(morgan('combined', {
   skip: (req) => req.path === '/health' || req.path === '/metrics',
 }));
 
-// 6. Payload size enforcement (10KB max) — secondary defense
-app.use(payloadSizeGuard(10240));
+// 6. Payload size enforcement (10KB max) — secondary defense.
+// Signed provider events can be larger and have their own limit in the webhook router.
+const limitApiPayload = payloadSizeGuard(10240);
+app.use((req, res, next) => (
+  req.path.startsWith('/api/v1/webhooks') ? next() : limitApiPayload(req, res, next)
+));
 
 // 7. JSON body parser (with built-in size limit)
 // NOTE: Webhook routes need raw body, so they use express.raw() in their own router.

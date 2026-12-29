@@ -2,7 +2,8 @@ const { query } = require('../config/database');
 const { redis } = require('../config/redis');
 const config = require('../config');
 
-const overdue = `type IN ('payment','refund') AND status IN ('approved','pending','processing','completed')
+// A legacy payment finished at 'completed'. Only v2 entries continue to settlement.
+const overdue = `type IN ('payment','refund') AND metadata->>'flow'='v2' AND status IN ('approved','pending','processing','completed')
   AND created_at < now() - interval '15 minutes'`;
 
 // A stream-scoped heartbeat is refreshed by the consumer loop, independent of

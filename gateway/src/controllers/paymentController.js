@@ -18,8 +18,8 @@ function createPayment(req, res, next) {
       return { status: 503, body: { error: 'Stripe test key is not configured' } };
     }
     const wallets = await client.query(
-      `SELECT user_id, currency FROM wallets WHERE user_id IN ($1,$2)
-       ORDER BY user_id FOR UPDATE`, [senderId, recipientId]);
+      `SELECT w.user_id, w.currency FROM wallets w JOIN users u ON u.id=w.user_id
+       WHERE w.user_id IN ($1,$2) AND u.is_active ORDER BY w.user_id FOR UPDATE OF w`, [senderId, recipientId]);
     if (wallets.rowCount !== 2) return { status: 404, body: { error: 'Wallet not found' } };
     if (wallets.rows.some(w => w.currency !== 'USD')) {
       return { status: 422, body: { error: 'Currency mismatch' } };
@@ -90,6 +90,7 @@ const getPayment = async (req, res, next) => {
         provider: entry.metadata?.provider,
         stripePaymentIntentId: entry.metadata?.provider === 'simulated' ? null : entry.stripe_payment_intent_id,
         description: entry.description,
+        blockReason: entry.metadata?.blockReason,
         originalPaymentId: entry.original_payment_id,
         ...(entry.type === 'payment' && entry.status === 'settled' && entry.metadata?.flow === 'v2' ? {
           refundable: entry.refundable, refunded: entry.refunded, refundPending: entry.pending,

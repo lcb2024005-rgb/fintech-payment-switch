@@ -20,6 +20,7 @@ Three services — a Node.js API gateway, a Python fraud engine and a Node.js le
 | Funds spent twice while a payment is under review | **Reservations.** Available balance subtracts every open payment. Funds move only at settlement. |
 | A worker crashes mid-message | **At-least-once consumers** on Redis Streams consumer groups. `XAUTOCLAIM` recovers idle messages; poison messages go to a dead-letter stream. |
 | The same settlement is delivered twice, or concurrently | The ledger locks the payment row, re-reads every financial field from PostgreSQL and inserts one `settlements` row per payment (unique constraint). Stream contents are treated as untrusted hints. |
+| A large transfer is split to stay under the fraud threshold | **Hourly send limit.** The fraud worker locks the sender's wallet and totals approved payments before approving another. Parallel workers cannot each approve a part. |
 | Two opposing transfers deadlock | Wallets are always locked in `user_id` order. |
 | Floating-point money errors | Strict decimal parsing into integer cents at the API boundary; `NUMERIC` in PostgreSQL. |
 | Silent ledger drift | A read-only **reconciler** rebuilds every balance from opening credits and settlements and flags mismatches. |
@@ -140,6 +141,7 @@ All routes begin with `/api/v1`. Send the login token as `Authorization: Bearer 
 | --- | --- |
 | POST `/auth/register`, `/auth/login` | Email and password authentication (rate-limited) |
 | POST `/auth/refresh` | Rotate a single-use refresh token |
+| POST `/auth/logout` | Revoke a refresh token. Issued access tokens stay valid until they expire (15 minutes by default). |
 | POST `/payments` | Create a reservation; requires `Idempotency-Key` |
 | GET `/payments/:id`, `/payments?limit=20&offset=0` | View your payments. Optional list filters are `direction` (sent, received, topup, refund) and `status` (posted, open, unsuccessful). Both default to all. |
 | POST `/payments/:id/refunds`, `/payments/:id/disputes` | Return funds as the recipient or open a case as the sender. Requires an idempotency key. |
@@ -164,6 +166,7 @@ Compose publishes every port on `127.0.0.1` only. The Nginx file in `infra/nginx
 - **Stripe test mode:** set `PAYMENT_PROVIDER=stripe-test`, a private `sk_test_` key and the webhook signing secret in your untracked `.env`. Forward test webhooks to `/api/v1/webhooks/stripe`. The adapter uses Stripe's test card. Never use this project for live funds.
 - **Simulator:** `simulated` works in development and test only. Each payment records its provider, and a worker refuses to switch providers for outstanding work.
 - **Fraud scoring:** without trained artifacts the engine uses demo rules and reports `degraded` health. `FALLBACK_THRESHOLD=0.55` (rules) and `FRAUD_THRESHOLD=0.85` (model) are independent and uncalibrated. Automatic IP blocking (`AUTO_BLOCK_IP`) is off by default because many customers can share an address.
+- **Hourly send limit:** `HOURLY_SEND_LIMIT=10000` blocks a payment that would take a sender's approved total above this USD amount within one hour. It applies from the second payment onward; a single payment is judged by scoring alone. The payment records `blockReason` as `hourly_limit` or `fraud_score`. Set `0` to disable.
 - **Training:** from `ai-engine/`, run `python -m src.model.train` on synthetic data, then rebuild the image. Artifacts are git-ignored. Load only trusted joblib files. Synthetic scores say nothing about real-world precision or recall.
 
 ## Testing
@@ -176,7 +179,7 @@ Compose publishes every port on `127.0.0.1` only. The Nginx file in `infra/nginx
 | PostgreSQL integration | `npm --prefix gateway run test:integration` | PostgreSQL |
 | End-to-end pipeline | `npm --prefix gateway run test:pipeline` | PostgreSQL, Redis 7, Python |
 
-The integration suite covers rollback, webhook signatures, contested funds, duplicate settlement, refresh-token races and reconciliation. The pipeline test starts the Python worker, the gateway HTTP app and the ledger consumer against real PostgreSQL and Redis, with the Stripe call stubbed. Both use randomly named schemas and streams, so they can share a disposable database.
+The integration suite covers rollback, webhook signatures, contested funds, duplicate settlement, refresh-token races, expired provider jobs and reconciliation. The pipeline test starts the Python worker, the gateway HTTP app and the ledger consumer against real PostgreSQL and Redis, with the Stripe call stubbed. Both use randomly named schemas and streams, so they can share a disposable database.
 
 ```powershell
 npm.cmd ci --prefix gateway

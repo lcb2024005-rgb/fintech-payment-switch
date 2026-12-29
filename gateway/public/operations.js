@@ -17,7 +17,8 @@ function operationsView() {
     `<div class="alerts" role="alert">${icon('info',19)}<div>${health.alerts.map(esc).join('<br>')}</div></div>` : '';
   const items = cases.slice(0,20).map((p,i) => {
     const kind = p.action ? caps(p.action) : (p.type === 'refund' ? 'Refund' : 'Payment');
-    const label = p.note || p.reason || (p.score != null ? 'Fraud score ' + p.score : caps(p.status));
+    const label = p.note || p.reason || (p.blockReason === 'hourly_limit' ? 'Hourly send limit' :
+      p.score != null ? 'Fraud score ' + p.score : caps(p.status));
     return `<button class="case-row" data-case-index="${i}">
       <b>${esc(kind)}<small>${shortId(p.id)}</small></b>
       <span>${esc(label)}</span><time>${when(p.createdAt)}</time>
@@ -54,6 +55,7 @@ function openCase(p) {
     ${summary}${field('Sender',p.senderId,true)}${field('Recipient',p.recipientId,true)}
     ${field('Status',p.status === 'completed' ? 'Settling' : caps(p.status))}
     ${p.score != null ? field('Fraud score',p.score) : ''}
+    ${p.blockReason ? field('Blocked by',p.blockReason === 'hourly_limit' ? 'Hourly send limit' : 'Fraud score') : ''}
     ${p.originalPaymentId ? field('Original payment',p.originalPaymentId,true) : ''}
     ${dispute ? field('Reason',p.reason) + field('Refundable',money(p.remaining)) : ''}
     ${conflict ? '<p>Another operator must review this transfer.</p>' :
@@ -109,7 +111,7 @@ function caseForm(p, action) {
   formModal(title, `<small>${description[action]}</small>${field('Payment',p.id,true)}
     ${refund ? `<label>Refund amount (USD)<input name="amount" inputmode="decimal" required value="${amount}"></label>` : ''}
     <label>Reason<textarea required maxlength="500" rows="3" name="reason" placeholder="Explain your request or decision"></textarea></label>`,
-  title, form => {
+  title, function submitCase(form) {
     const body = { reason: form.elements.reason.value.trim() };
     if (!body.reason) throw Error('A reason is required.');
     if (refund) {
@@ -150,6 +152,11 @@ function caseForm(p, action) {
           submit.textContent = title;
           submit.disabled = false;
           for (const input of form.querySelectorAll('input,textarea')) input.readOnly = false;
+          // The form is editable again, so the next submission must read it afresh.
+          form.onsubmit = e => {
+            e.preventDefault();
+            try { submitCase(form); } catch (invalid) { error.textContent = invalid.message; }
+          };
         }
       } finally { busy = false; }
     };

@@ -36,6 +36,14 @@ class Gateway {
     return new Gateway(await Gateway.request('/auth/' + action, credentials));
   }
 
+  // Best effort. Wait for a rotation in progress so its replacement token is revoked too.
+  async signOut() {
+    try {
+      await this.rotation?.catch(() => {});
+      await Gateway.request('/auth/logout', { refreshToken: this.refreshToken });
+    } catch { /* The session is discarded locally either way. */ }
+  }
+
   async api(path, body, key) {
     const token = this.token;
     try {

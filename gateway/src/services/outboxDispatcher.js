@@ -13,14 +13,25 @@ const batchSize = 16;
 let timer;
 let active;
 
+// Creating a charge or refund again is only safe inside the provider's idempotency
+// window. Work that already has a provider reference is just read back, and
+// finished work is a no-op, so neither needs to be quarantined.
+async function unsafeToRetry(row) {
+  if (!row.expired) return false;
+  const { rowCount } = await query(
+    `SELECT 1 FROM ledger_entries WHERE payment_id=$1 AND status IN ('approved','processing')
+       AND CASE type WHEN 'refund' THEN provider_refund_id ELSE stripe_payment_intent_id END IS NULL`,
+    [row.payload.paymentId]);
+  return rowCount > 0;
+}
+
 async function deliver(row) {
   const { paymentId } = row.payload;
   let status = 'processed';
   let delay = 0;
   try {
     if (['charge', 'refund'].includes(row.event_type)) {
-      // Never recreate an ambiguous charge beyond the provider's retry window.
-      if (row.expired) {
+      if (await unsafeToRetry(row)) {
         status = 'failed';
         logger.error('Reconcile expired provider operation manually', { paymentId });
       } else if (row.event_type === 'refund') {
