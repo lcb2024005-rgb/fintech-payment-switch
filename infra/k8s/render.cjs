@@ -27,7 +27,7 @@ for (const {name,image,port,lane,scale} of workers) {
   const environment = [
     secret('DATABASE_URL','switch-db-app','uri'),
     env('DB_POOL_SIZE','6'), env('LOG_LEVEL','warn'),
-    env('NODE_ENV','development'), env('PAYMENT_PROVIDER','simulated'),
+    env('NODE_ENV','test'), env('PAYMENT_PROVIDER','simulated'),
   ];
   if (lane !== 'charges') {
     environment.push(redisAuth,env('REDIS_URL','redis://:$(CACHE_PASSWORD)@switch-cache:6379'));

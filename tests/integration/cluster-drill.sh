@@ -5,7 +5,9 @@ set -euo pipefail
 [[ $(kubectl config current-context) == k3d-payment-drill ]]
 k() { kubectl -n "$SWITCH_NAMESPACE" "$@"; }
 primary() { k get cluster.postgresql.cnpg.io switch-db -o jsonpath='{.status.currentPrimary}'; }
-load() { k exec -i deployment/gateway -- env SWITCH_DISPOSABLE_DRILL=yes node - "$1" 32 64 < tests/load/cluster.cjs; }
+load() { k exec -i pod/load-driver -- node - "$1" 64 128 < tests/load/cluster.cjs; }
+k create -f tests/load/driver.yaml
+k wait pod/load-driver --for=condition=Ready --timeout=90s
 # A ready service and metrics API are independent. Require HPA to see real CPU data.
 for app in gateway charge-worker; do
   k wait hpa/"$app" --for=condition=ScalingActive --timeout=180s
@@ -18,8 +20,26 @@ initial=$(primary)
 ready=$(k exec "$initial" -c postgres -- psql -XAt -d payments -c "SELECT count(*) FROM pg_stat_replication WHERE state='streaming' AND sync_state IN ('sync','quorum')")
 [[ $ready -ge 1 ]]
 echo "Streaming synchronous candidates: $ready"
-load load | tee "$RUNNER_TEMP/results.json"
+load load > "$RUNNER_TEMP/results.json" &
+load_pid=$!
+peak=0
+replaced=false
+while kill -0 "$load_pid" 2>/dev/null; do
+  ready=$(k get deployment/gateway -o jsonpath='{.status.readyReplicas}')
+  if [[ ${ready:-0} -gt $peak ]]; then peak=$ready; fi
+  if [[ $replaced == false && $peak -gt 2 ]]; then
+    publisher=$(k get pods -l app=stream-publisher -o jsonpath='{.items[0].metadata.name}')
+    k delete pod "$publisher" --wait=false
+    replaced=true
+  fi
+  sleep 5
+done
+wait "$load_pid"
+cat "$RUNNER_TEMP/results.json"
 k get hpa
+echo "Peak ready gateways: $peak"
+[[ $peak -gt 2 && $replaced == true ]]
+k rollout status deployment/stream-publisher --timeout=120s
 digest=$(node -p 'require(process.env.RUNNER_TEMP+"/results.json").digest')
 [[ $digest =~ ^[0-9a-f]{64}$ ]]
 # Verify an acknowledged write set through a primary replacement and a fresh connection.
@@ -37,7 +57,7 @@ k rollout status deployment/gateway --timeout=120s
 [[ $(load verify) == "$digest" ]]
 echo "All receipts and reconciliation verified after promotion."
 # Exercise a fresh authenticated write through the service after failover.
-k exec -i deployment/gateway -- node - <<'NODE'
+k exec -i pod/load-driver -- node - <<'NODE'
 const {Client} = require('pg');
 const jwt = require('jsonwebtoken');
 const {randomUUID} = require('node:crypto');

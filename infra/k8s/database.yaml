@@ -4,6 +4,10 @@ metadata:
   name: switch-db
 spec:
   instances: 3
+  # Application pools keep idle sessions open. Bound the wait for clients to
+  # disconnect, retaining time for PostgreSQL to finish a fast shutdown.
+  smartShutdownTimeout: 10
+  stopDelay: 120
   bootstrap:
     initdb:
       database: payments
