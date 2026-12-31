@@ -51,7 +51,7 @@ for (const {name,image,port,lane,scale} of workers) {
   if (lane) container.command = ['node','src/worker.js'];
   if (image === 'ai-engine') {
     container.command = ['python3.11','-m','uvicorn','src.main:app','--host','0.0.0.0','--port','8000'];
-    environment.push(env('OPENBLAS_NUM_THREADS','1'),env('OMP_NUM_THREADS','1'));
+    environment.push(env('OPENBLAS_NUM_THREADS','1'),env('OMP_NUM_THREADS','1'),env('FRAUD_CONCURRENCY','3'));
   }
   add('apps/v1','Deployment',name,{
     ...(scale ? {} : {replicas:2}), selector,

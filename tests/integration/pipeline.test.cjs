@@ -19,6 +19,7 @@ Object.assign(process.env, {
   NODE_ENV:'test', PAYMENT_PROVIDER:process.env.TEST_PROVIDER || 'stripe-test', DATABASE_URL:TEST_DATABASE_URL, REDIS_URL:TEST_REDIS_URL,
   PGOPTIONS:'-c search_path='+schema+',public', LEDGER_BLOCK_MS:'250', DB_POOL_SIZE:'6',
   FRAUD_STREAM_NAME:schema+':fraud', FRAUD_CONSUMER_GROUP:'pipeline-fraud', LEDGER_STREAM_NAME:schema+':ledger',
+  FRAUD_CONCURRENCY:'3',
   DLQ_STREAM_NAME:schema+':dlq', AUTO_BLOCK_IP:'false', HOURLY_SEND_LIMIT:'10000', FALLBACK_THRESHOLD:'0.55',
   JWT_SECRET:randomUUID(), STRIPE_SECRET_KEY:'sk_test_offline',
 });

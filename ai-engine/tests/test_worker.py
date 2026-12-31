@@ -5,10 +5,56 @@ from uuid import uuid4
 
 import pytest
 import redis.asyncio as aioredis
+from pydantic import ValidationError
 
+from src.config import Settings, settings
 from src.schemas.transaction import TransactionInput
 from src.services.scorer import score_transaction
 from src.worker import FraudStreamWorker
+
+
+@pytest.mark.parametrize("width", [1, 3])
+def test_fraud_batch_bounds_inflight_work_and_includes_the_tail(width):
+    worker = FraudStreamWorker()
+    active = peak = 0
+    seen = []
+
+    async def process(message_id, fields):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        seen.append((message_id, fields))
+        active -= 1
+
+    messages = [(str(i), {"payment_id": str(uuid4())}) for i in range(10)]
+    with patch.object(settings, "fraud_concurrency", width), patch.object(worker, "_process_message", process):
+        asyncio.run(worker._process_batch(messages))
+    assert (peak, active) == (width, 0)
+    assert sorted(seen) == messages
+
+
+def test_broker_failure_waits_for_siblings_before_reconnecting():
+    worker = FraudStreamWorker()
+    completed = []
+
+    async def process(message_id, fields):
+        if message_id == "a":
+            raise aioredis.ResponseError("NOGROUP")
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        completed.append(message_id)
+
+    with patch.object(settings, "fraud_concurrency", 2), patch.object(worker, "_process_message", process):
+        with pytest.raises(aioredis.ResponseError, match="NOGROUP"):
+            asyncio.run(worker._process_batch([("a", {}), ("b", {}), ("c", {})]))
+    assert completed == ["b"]
+
+
+@pytest.mark.parametrize("width", [0, 7])
+def test_fraud_concurrency_keeps_capacity_for_health_checks(width):
+    with pytest.raises(ValidationError):
+        Settings(fraud_concurrency=width)
 
 
 def test_heuristic_high_risk_is_reachable_and_public_score_has_no_side_effects():

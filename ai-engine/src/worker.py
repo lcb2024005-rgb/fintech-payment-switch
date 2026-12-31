@@ -120,8 +120,7 @@ class FraudStreamWorker:
                 claimed = await self.redis.xautoclaim(
                     self.stream_name, self.group_name, self.consumer_name, 60000, cursor, count=10)
                 cursor = claimed[0]
-                for message_id, fields in claimed[1]:
-                    await self._process_message(message_id, fields)
+                await self._process_batch(claimed[1])
                 messages = await self.redis.xreadgroup(
                     groupname=self.group_name,
                     consumername=self.consumer_name,
@@ -135,8 +134,7 @@ class FraudStreamWorker:
                     continue
 
                 for _, stream_messages in messages:
-                    for message_id, fields in stream_messages:
-                        await self._process_message(message_id, fields)
+                    await self._process_batch(stream_messages)
 
             except aioredis.ResponseError as e:
                 if "NOGROUP" in str(e):
@@ -156,6 +154,21 @@ class FraudStreamWorker:
             except Exception as e:
                 logger.error("Worker error: %s", str(e), exc_info=True)
                 await asyncio.sleep(1)
+
+    async def _process_batch(self, messages):
+        """Overlap independent database waits. Sender limits still serialize on the wallet row."""
+        width = settings.fraud_concurrency
+        for start in range(0, len(messages), width):
+            batch = messages[start:start + width]
+            if len(batch) == 1:
+                await self._process_message(*batch[0])
+                continue
+            # Finish all in-flight acknowledgements before the outer loop replaces Redis.
+            results = await asyncio.gather(
+                *(self._process_message(*delivery) for delivery in batch), return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
 
     async def _process_message(self, message_id: str, fields: dict):
         """Score using the database snapshot. Broker failures are separate from scoring."""

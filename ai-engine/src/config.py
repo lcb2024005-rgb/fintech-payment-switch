@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     # Redis Streams
     fraud_stream_name: str = "fraud:transactions"
     fraud_consumer_group: str = "fraud-detection-group"
+    fraud_concurrency: int = Field(default=1, ge=1, le=6)
     ledger_stream_name: str = "ledger:settlements"
     dlq_stream_name: str = "fraud:dlq"
     max_retries: int = Field(default=3, ge=0)

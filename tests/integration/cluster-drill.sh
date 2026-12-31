@@ -51,7 +51,8 @@ for i in {1..90}; do
   sleep 2
 done
 [[ $next =~ ^switch-db-[0-9]+$ && $initial != "$next" ]]
-echo "Primary changed from $initial to $next after $(($(date +%s)-start))s"
+elapsed=$(($(date +%s)-start))
+echo "Primary changed from $initial to $next after ${elapsed}s"
 k wait cluster.postgresql.cnpg.io/switch-db --for=condition=Ready --timeout=300s
 k rollout status deployment/gateway --timeout=120s
 [[ $(load verify) == "$digest" ]]
@@ -89,3 +90,6 @@ const client = new Client({connectionString:process.env.DATABASE_URL});
   throw Error('New payment did not settle after failover');
 })().catch(e=>{console.error(e.message);process.exitCode=1;}).finally(()=>client.end());
 NODE
+
+# Publish only after receipt verification and the post-promotion write succeed.
+node tests/load/report.cjs "$RUNNER_TEMP/results.json" "$peak" "$elapsed" >> "$GITHUB_STEP_SUMMARY"
