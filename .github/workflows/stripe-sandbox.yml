@@ -40,7 +40,7 @@ jobs:
           REPORT: ${{ runner.temp }}/stripe-sandbox.md
         run: |
           set -euo pipefail
-          if [[ ! "$STRIPE_SECRET_KEY" =~ ^sk_test_[a-zA-Z0-9]{20,}$ ]]; then
+          if [[ ! "$STRIPE_SECRET_KEY" =~ ^(sk|rkcs)_test_[a-zA-Z0-9]{20,}$ ]]; then
             echo "::error::Configure a Stripe test key in the stripe-sandbox environment."
             exit 1
           fi

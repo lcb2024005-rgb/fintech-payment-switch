@@ -37,7 +37,14 @@ test('the gateway rejects typos in dispatch mode instead of starting another wor
   expect(() => config.validateHttp()).toThrow(/DISPATCH_MODE/);
 });
 
-test('no role accepts a live key', () => {
-  process.env.STRIPE_SECRET_KEY = 'sk_live_invalid';
+test('a claimable sandbox authorizes a test charge worker', () => {
+  process.env.STRIPE_SECRET_KEY = 'rkcs_test_' + 'a'.repeat(30);
+  const config = require('../../src/config');
+  expect(() => config.validateWorker('charges')).not.toThrow();
+});
+
+test.each(['sk_live_invalid','rkcs_live_invalid','rk_live_invalid','pk_test_invalid',
+  'rkcs_test_', 'rkcs_test_unusable', 'prefix_rkcs_test_invalid'])('rejects %s in every role', key => {
+  process.env.STRIPE_SECRET_KEY = key;
   expect(() => require('../../src/config')).toThrow(/test keys/);
 });

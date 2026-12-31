@@ -1,5 +1,5 @@
 // Runs the gateway and ledger code against Stripe's real test-mode API.
-// Needs a disposable PostgreSQL database and your own sk_test_ key in .env.
+// Needs disposable PostgreSQL and a standard or claimable Stripe sandbox key.
 // Fraud approval and Redis delivery are supplied here; pipeline.test covers them.
 const { randomUUID } = require('node:crypto');
 const assert = require('node:assert/strict');
@@ -14,8 +14,8 @@ if (!process.env.STRIPE_SECRET_KEY && fs.existsSync(envFile)) {
   const value = /^STRIPE_SECRET_KEY=(.*)$/m.exec(fs.readFileSync(envFile, 'utf8'))?.[1];
   process.env.STRIPE_SECRET_KEY = (value || '').trim().replace(/^(['"])(.*)\1$/, '$2');
 }
-if (!/^sk_test_[A-Za-z0-9]{20,}$/.test(process.env.STRIPE_SECRET_KEY || '')) {
-  throw Error('Put your own Stripe test key (sk_test_...) in STRIPE_SECRET_KEY in .env');
+if (!/^(?:sk|rkcs)_test_[A-Za-z0-9]{20,}$/.test(process.env.STRIPE_SECRET_KEY || '')) {
+  throw Error('Set STRIPE_SECRET_KEY to a standard or claimable Stripe sandbox test key');
 }
 if (!process.env.TEST_DATABASE_URL) throw Error('Set TEST_DATABASE_URL to a disposable database');
 const schema = 'stripe_' + randomUUID().replaceAll('-', '');
@@ -65,8 +65,8 @@ async function refundUntilFinal(id) {
   let polls = 0;
   for (;; polls++) {
     try { await processRefund(id); return polls; } catch (err) {
-      if (!/Awaiting/.test(err.message) || polls >= 40) throw err;
-      await sleep(3000);
+      if (!/Awaiting/.test(err.message) || polls >= 60) throw err;
+      await sleep(Math.min(5000,1000+polls*1000));
     }
   }
 }
@@ -81,7 +81,7 @@ async function check(name, work) {
   } catch (err) {
     failed = true;
     // Provider messages can quote part of a key.
-    const message = String(err.message).split('\n')[0].replace(/sk_\w+/g, '[key]');
+    const message = String(err.message).split('\n')[0].replace(/(?:sk|rkcs|rk|pk|whsec)_\S+/g, '[key]');
     results.push([name, '**Fail**', message.replaceAll('|', '/'), Date.now() - started]);
   }
   console.log(results.at(-1).slice(0, 3).join(' · '));
@@ -104,11 +104,13 @@ async function main() {
     assert.equal(intent.metadata.internal_payment_id, id);
     await Promise.all([ledger.settle({ payment_id: id }), ledger.settle({ payment_id: id })]);
     assert.deepEqual([await balance(alice), await balance(bob)], ['87.66', '12.34']);
-    return 'Stripe received $12.34; wallets moved by $12.34';
+    return 'Stripe confirmed $12.34 and wallets moved by $12.34';
   });
 
   await check('Lost reply is retried without a second charge', async () => {
     const lost = await pay(alice, bob, '2.00');
+    const close = process.env.STRIPE_CLI
+      ? await require('./listener.cjs').listen(app,gateway('./src/config')) : null;
     // Let Stripe commit, then lose the transport response before the gateway
     // can persist it. No database history is rewritten for this drill.
     const { create } = stripe.paymentIntents;
@@ -121,13 +123,27 @@ async function main() {
       await assert.rejects(charge(lost), /Injected lost reply/);
       assert.ok(first);
       assert.equal((await entry(lost)).status, 'approved');
+      if (close) {
+        // Withhold the retry until the actual forwarded event is durably in the inbox.
+        let callbacks;
+        for (let i = 0; i < 60; i++) {
+          callbacks = await run(`SELECT outcome FROM provider_callbacks
+            WHERE payment_id=$1 AND intent_id=$2 AND amount_cents=200`,lost,first);
+          if (callbacks.length) break;
+          await sleep(500);
+        }
+        assert.deepEqual(callbacks,[{outcome:'completed'}],'Missing or duplicate forwarded Stripe event');
+        assert.equal((await entry(lost)).status,'approved');
+      }
     } finally {
       stripe.paymentIntents.create = create;
+      if (close) await close();
     }
     await charge(lost);
     assert.equal((await entry(lost)).stripe_payment_intent_id, first);
     assert.ok(await ledger.settle({ payment_id: lost }));
-    return 'Same PaymentIntent returned for the repeated request';
+    return close ? 'Stripe CLI delivered a signed event before retry. Same intent returned and settled once'
+      : 'Same PaymentIntent returned for the repeated request';
   });
 
   await check('Declined card releases the reservation', async () => {
@@ -137,7 +153,7 @@ async function main() {
     assert.equal((await entry(declined)).status, 'failed');
     await ledger.settle({ payment_id: declined });
     assert.equal(await balance(alice), before);
-    return 'Stripe declined; no funds moved';
+    return 'Stripe declined the charge and no funds moved';
   });
 
   await check('Partial and final refunds match Stripe', async () => {
@@ -149,7 +165,7 @@ async function main() {
     await post(bob, 'payments/' + id + '/refunds', { amount: '0.01', reason: 'Too much' }, 409);
     const { data } = await stripe.refunds.list({ payment_intent: intent.id });
     assert.deepEqual(data.map(r => r.amount).sort(), [500, 734]);
-    return '$5.00 + $7.34 returned; a further $0.01 rejected';
+    return '$5.00 + $7.34 returned and a further $0.01 rejected';
   });
 
   await check('Delayed refund is polled to completion', async () => {
@@ -176,7 +192,7 @@ async function main() {
     await send(stripe.webhooks.generateTestHeaderString({ payload, secret: process.env.STRIPE_WEBHOOK_SECRET })).expect(200);
     await send('t=1,v1=bad').expect(400);
     assert.equal((await entry(id)).status, 'settled');
-    return 'Replay left the settled payment unchanged; bad signature rejected';
+    return 'Replay left the settlement unchanged and the bad signature was rejected';
   });
 
   await check('Ledger reconciles', async () => {
@@ -185,11 +201,11 @@ async function main() {
   });
 }
 
-main().catch(err => { failed = true; console.error(err.message.replace(/sk_\w+/g, '[key]')); }).finally(async () => {
+main().catch(err => { failed = true; console.error(err.message.replace(/(?:sk|rkcs|rk|pk|whsec)_\S+/g, '[key]')); }).finally(async () => {
   await ledger.close();
   await pool.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE');
   await pool.end();
-  if (process.env.REPORT && results.length) {
+  if (process.env.REPORT && results.length && !failed) {
     fs.writeFileSync(process.env.REPORT, `# Stripe test-mode results
 
 Generated by \`tests/stripe/test_mode.cjs\` on ${new Date().toISOString().slice(0, 10)} against Stripe's test API with \`stripe\` ${JSON.parse(fs.readFileSync(path.join(root, 'gateway/node_modules/stripe/package.json'), 'utf8')).version}. No real money moved.
@@ -202,7 +218,7 @@ ${results.map(([name, result, detail, ms]) => `| ${name} | ${result} | ${detail}
 
 - Stripe handled every PaymentIntent and refund. PostgreSQL, the gateway and the settlement code were real.
 - Fraud approval and Redis delivery were supplied by the script. The pipeline test covers them.
-- The webhook check used an event fetched from Stripe but signed locally. It does not prove delivery from Stripe to a public endpoint.
+- ${process.env.STRIPE_CLI ? 'Stripe CLI forwarded a signed success event to the loopback gateway while the charge response was missing.' : 'The CLI event listener was disabled.'} The replay test signed a separate event locally. Public webhook delivery was outside this test.
 - A refund that Stripe first reports as successful and later reverses is not handled.
 `);
   }

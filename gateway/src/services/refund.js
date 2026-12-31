@@ -28,7 +28,7 @@ async function processRefund(id, expired = false, execute = query) {
     result = await stripe.refunds.create(params, { idempotencyKey: 'refund:' + id });
   }
   // Stripe's Refund resource need not include a livemode field. The gateway
-  // only accepts sk_test_ credentials and binds each reply to its original intent.
+  // only accepts sandbox credentials and binds each reply to its original intent.
   if (!validRefund(r, result)) throw Error('Provider refund mismatch');
   const status = await recordRefund(id, result, execute);
   if (status === 'processing') throw Error('Awaiting refund confirmation');

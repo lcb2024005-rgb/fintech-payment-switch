@@ -55,7 +55,8 @@ if (!['stripe-test', 'simulated'].includes(config.provider) ||
     (config.provider === 'simulated' && !['test', 'development'].includes(config.env))) {
   throw new Error('Select stripe-test or explicitly enable simulated payments in development/test');
 }
-if (!config.stripe.secretKey.startsWith('sk_test_')) {
+// Standard test secret (including offline fixtures) or a temporary claimable sandbox.
+if (!/^(?:sk_test_[a-zA-Z0-9_]+|rkcs_test_[a-zA-Z0-9]{20,})$/.test(config.stripe.secretKey)) {
   throw new Error('Only Stripe test keys are supported by this simulator');
 }
 function requireSecrets(keys) {
