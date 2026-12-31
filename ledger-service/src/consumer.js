@@ -13,11 +13,12 @@ const { settle } = require('./settlement');
 
 let redis = null;
 let running = false;
+let groupReady = false;
 
 /**
- * Initialize the Redis connection and ensure the consumer group exists.
+ * Keep the same auto-reconnecting client when the stream disappears.
  */
-const connect = async () => {
+const connect = () => {
   redis = new Redis(config.redis.url, {
     maxRetriesPerRequest: 3,
     retryStrategy(times) {
@@ -31,8 +32,11 @@ const connect = async () => {
   redis.on('error', (err) => {
     logger.error('Redis client error', { error: err.message });
   });
+};
 
-  // Create consumer group (idempotent — BUSYGROUP means it already exists)
+const ensureGroup = async () => {
+  // Start at zero so messages published during recovery are not skipped.
+  // BUSYGROUP can also mean a previous CREATE succeeded but its reply was lost.
   try {
     await redis.xgroup(
       'CREATE',
@@ -46,7 +50,7 @@ const connect = async () => {
       config.ledgerStream.name
     );
   } catch (err) {
-    if (err.message && err.message.includes('BUSYGROUP')) {
+    if (/^(?:ERR )?BUSYGROUP\b/.test(err.message)) {
       logger.debug('Consumer group "%s" already exists', config.ledgerStream.consumerGroup);
     } else {
       throw err;
@@ -60,7 +64,8 @@ const connect = async () => {
  * the settlement engine. ACKs on success, leaves in PEL on failure.
  */
 const start = async () => {
-  await connect();
+  connect();
+  groupReady = false;
   running = true;
 
   const { name: stream, consumerGroup, consumerName, batchSize, blockMs } = config.ledgerStream;
@@ -76,6 +81,12 @@ const start = async () => {
   let cursor = '0-0';
   while (running) {
     try {
+      if (!groupReady) {
+        await ensureGroup();
+        if (!running) break;
+        cursor = '0-0';
+        groupReady = true;
+      }
       // XREADGROUP — block for messages, process in batches
       // Redis 7. Recover work left pending by crashed or disconnected consumers.
       const [next, claimed] = await redis.xautoclaim(
@@ -119,12 +130,13 @@ const start = async () => {
       }
     } catch (err) {
       if (!running) break;
-      if (err.message && err.message.includes('NOGROUP')) {
-        logger.error('Consumer group does not exist — recreating...');
-        redis.disconnect();
-        await connect();
+      if (groupReady && /^(?:ERR )?NOGROUP\b/.test(err.message)) {
+        logger.warn('Recreating missing settlement group', { stream, consumerGroup });
+        // Run CREATE inside the retry loop so a second outage cannot kill it.
+        groupReady = false;
       } else {
-        logger.error('Consumer loop error', { error: err.message });
+        if (!groupReady && /^(NOAUTH|WRONGPASS|NOPERM|WRONGTYPE)\b/.test(err.message)) throw err;
+        logger.error('Consumer loop error', { error: err.message, groupReady });
         // Brief pause before retrying to avoid tight error loops
         await new Promise((resolve) => setTimeout(resolve, 2000));
       }
@@ -137,6 +149,7 @@ const start = async () => {
  */
 const stop = async () => {
   running = false;
+  groupReady = false;
   if (redis) {
     await redis.quit();
     logger.info('Redis connection closed');
@@ -149,7 +162,7 @@ const stop = async () => {
  */
 const redisHealthCheck = async () => {
   try {
-    if (!redis) return false;
+    if (!redis || !running || !groupReady) return false;
     const pong = await redis.ping();
     return pong === 'PONG';
   } catch {

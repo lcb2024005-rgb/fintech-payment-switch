@@ -65,9 +65,17 @@ The Operations tab refreshes every 15 seconds while visible. [Prometheus alerts]
 | Quarantined jobs or dead letters | Inspect durable evidence and resolve the cause before any replay. Recording a review leaves the alert active. |
 | Redis or a scrape target unavailable | Restore connectivity and confirm the heartbeat and collection timestamps recover. |
 
+## Settlement recovery after Redis interruptions
+
+The ledger checks for pending messages idle for at least 60 seconds before reading new ones. A replacement worker can claim a delivery left by a crashed consumer. It checks the PostgreSQL payment row under lock before moving funds. A duplicate for an already settled payment is acknowledged without posting again.
+
+If the settlement group disappears, the worker recreates it from the beginning of the surviving stream. It resets its pending scan and retries a lost group creation reply. The ledger health endpoint reports degraded while the group is being rebuilt. An empty stream after Redis data loss requires the PostgreSQL outbox to republish unfinished settlements on its next check, normally within five minutes of the previous publication.
+
+During recovery, check the ledger heartbeat, the pending count for the settlement group and the payment timeline. Leave pending messages in place for recovery. Run reconciliation after the backlog drains.
+
 ## Verification
 
-Run the unit, integration and pipeline commands in the [README](../README.md#testing) against disposable services. Run the pipeline again with `TEST_PROVIDER=simulated`. The default uses an offline Stripe double. With Chrome installed and the same disposable test URLs set, the following extra checks cover the browser and alert rules.
+Run the unit, integration and pipeline commands in the [README](../README.md#testing) against disposable services. The default pipeline uses an offline Stripe double. It ages one unacknowledged delivery to 65 seconds, waits for another consumer to settle it, then removes the test group and injects a duplicate in the same Redis transaction. It checks that the worker drains pending messages, keeps a single posting and can settle the refund. Run the pipeline again with `TEST_PROVIDER=simulated` to exercise independent dispatchers. With Chrome installed and the same disposable test URLs set, the following extra checks cover the browser and alert rules.
 
 ```powershell
 npm.cmd install --prefix tests/browser --no-save --ignore-scripts playwright-core@1.66.1

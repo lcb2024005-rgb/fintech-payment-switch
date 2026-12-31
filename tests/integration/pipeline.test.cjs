@@ -53,6 +53,7 @@ test('HTTP → fraud worker → provider → ledger, with approved and blocked p
   const dispatchers = [];
   const simulated = process.env.PAYMENT_PROVIDER === 'simulated';
   const external = simulated;
+  const { name: stream, consumerGroup: group } = ledger('./src/config').ledgerStream;
   try {
     const limiter = gateway('./src/middleware/rateLimiter').rateLimiter({keyPrefix:schema,maxRequests:2});
     const limited = gateway('express')();
@@ -78,7 +79,20 @@ test('HTTP → fraud worker → provider → ledger, with approved and blocked p
       }
     }
     const pump = async () => {
-      if (!external) await processBatch();
+      if (!external) {
+        await processBatch();
+        if (!loop) {
+          // A crashed replica read the only settlement and never acknowledged it.
+          // Age its pending entry in Redis instead of sleeping for a minute.
+          const batch = await redis.xreadgroup('GROUP',group,'stopped','COUNT',1,'STREAMS',stream,'>');
+          if (!batch?.length) return;
+          const [[messageId,fields]] = batch[0][1];
+          assert.deepEqual(fields,['payment_id',ids[0]]);
+          assert.deepEqual(await redis.xclaim(stream,group,'stopped',0,messageId,'IDLE',65000,'JUSTID'),[messageId]);
+          assert.equal((await redis.xpending(stream,group))[0],1);
+          loop = consumer.start();
+        }
+      }
       for (const d of dispatchers) assert.equal(d.exitCode,null,'Dispatcher exited');
     };
     worker = spawn(process.env.PYTHON || 'python', ['-c', [
@@ -87,7 +101,8 @@ test('HTTP → fraud worker → provider → ledger, with approved and blocked p
       'from src.worker import worker',
       'asyncio.run(worker.start())',
     ].join('\n')], {cwd:path.join(root,'ai-engine'), stdio:'inherit', windowsHide:true});
-    loop = consumer.start();
+    if (external) loop = consumer.start();
+    else await redis.xgroup('CREATE',stream,group,'0','MKSTREAM');
     const ids = [];
     for (const amount of ['10.01','10000.00']) {
       const r = await request(app).post('/api/v1/payments').set('Authorization','Bearer '+token)
@@ -109,6 +124,26 @@ test('HTTP → fraud worker → provider → ledger, with approved and blocked p
     assert.deepEqual(charges,process.env.PAYMENT_PROVIDER === 'simulated' ? [] : [1001]);
     const balances = await pool.query('SELECT balance FROM wallets WHERE user_id IN ($1,$2) ORDER BY balance',[sender,recipient]);
     assert.deepEqual(balances.rows.map(w=>w.balance),['10.01','10989.99']);
+    if (!external) {
+      // Lose the group, then publish a duplicate before it can be rebuilt.
+      // The same running consumer must replay it from zero and drain its PEL.
+      const drain = async () => {
+        for (let i=0;i<80 && await redis.xlen(stream);i++) await sleep(100);
+        assert.equal(await redis.xlen(stream),0,'Settlement stream did not drain');
+        assert.equal((await redis.xpending(stream,group))[0],0);
+      };
+      await drain();
+      const [[destroyError,destroyed],[addError,copy]] = await redis.multi()
+        .xgroup('DESTROY',stream,group).xadd(stream,'*','payment_id',ids[0]).exec();
+      assert.ifError(destroyError);
+      assert.equal(destroyed,1);
+      assert.ifError(addError);
+      assert.ok(copy);
+      await drain();
+      assert.equal(await consumer.redisHealthCheck(),true);
+      const posted = await pool.query('SELECT count(*) FROM settlements WHERE payment_id=$1',[ids[0]]);
+      assert.equal(posted.rows[0].count,'1');
+    }
     // Exercise a real compensating entry through the same dispatcher and consumer.
     stripe.refunds.create = async params => ({
       ...params, id:'re_pipeline', currency:'usd', status:'succeeded', livemode:false
