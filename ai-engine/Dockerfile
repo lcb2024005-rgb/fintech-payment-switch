@@ -1,47 +1,40 @@
 # =============================================================================
 # Python AI Engine — Multi-Stage Dockerfile
 # =============================================================================
-# Stage 1: Install Python dependencies
+# Stage 1: Install Python dependencies from prebuilt wheels
 # Stage 2: Minimal runtime image
 # =============================================================================
 
 # ── Stage 1: Builder ────────────────────────────────────────────────────────
 FROM python:3.11-slim AS builder
 
-WORKDIR /build
-
-# Install system dependencies for building ML packages
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    && rm -rf /var/lib/apt/lists/*
-
-# Copy and install Python dependencies
 COPY requirements.txt .
-RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
+# Every dependency ships a glibc wheel, so no compiler is needed.
+RUN pip install --no-cache-dir --only-binary=:all: --target=/install -r requirements.txt
 
 # ── Stage 2: Runtime ────────────────────────────────────────────────────────
-FROM python:3.11-slim AS runtime
+# Wolfi uses glibc, which the ML wheels need (Alpine uses musl). It carries far
+# fewer system packages than Debian slim and publishes fixes sooner.
+# Python must keep the same minor version as the builder.
+FROM cgr.dev/chainguard/wolfi-base:latest AS runtime
+
+# XGBoost uses OpenMP at runtime.
+RUN apk upgrade --no-cache && apk add --no-cache python-3.11 libgomp libstdc++
 
 # Security: run as non-root user
-RUN groupadd -r appgroup && useradd -r -g appgroup -d /app -s /sbin/nologin appuser
+RUN addgroup -S appgroup && adduser -S -G appgroup -h /app appuser
 
 WORKDIR /app
 
-# XGBoost uses OpenMP at runtime.
-RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm -rf /var/lib/apt/lists/*
+ENV PYTHONPATH=/opt/python PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+COPY --from=builder /install /opt/python
 
-# Copy installed Python packages from builder
-COPY --from=builder /install /usr/local
-
-# This image only runs preinstalled wheels. Drop the build tool and its vendored packages.
-RUN python -m pip uninstall -y setuptools && python -m pip check
+# Fail the build if a compiled dependency cannot load on this base.
+RUN python3.11 -c "import numpy, pandas, psycopg, sklearn, uvloop, xgboost"
 
 # Copy application source
-COPY src/ ./src/
-COPY models/ ./models/
-
-# Create models directory if it doesn't exist (for first-time builds)
-RUN mkdir -p /app/models && chown -R appuser:appgroup /app
+COPY --chown=appuser:appgroup src/ ./src/
+COPY --chown=appuser:appgroup models/ ./models/
 
 USER appuser
 
@@ -50,7 +43,7 @@ EXPOSE 8000
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" || exit 1
+    CMD python3.11 -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" || exit 1
 
 # Start the FastAPI application
-CMD ["uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
+CMD ["python3.11", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]

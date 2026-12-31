@@ -30,12 +30,14 @@ router.get('/', async (req, res, next) => {
 
 router.post('/:jobId/verify', rateLimiter({ keyPrefix: 'review', maxRequests: 20 }), async (req, res, next) => {
   const { jobId } = req.params;
-  const intentId = req.body?.intentId;
-  if (!validId(jobId) || typeof intentId !== 'string' || !/^pi_[a-zA-Z0-9_]{1,252}$/.test(intentId)) {
-    return res.status(400).json({ error: 'Invalid job or test intent ID' });
+  const { intentId, refundId } = req.body || {};
+  const reference = intentId ?? refundId;
+  if (!validId(jobId) || typeof reference !== 'string' || Object.keys(req.body).length !== 1 ||
+      !(intentId ? /^pi_[a-zA-Z0-9_]{1,252}$/ : /^re_[a-zA-Z0-9_]{1,252}$/).test(reference)) {
+    return res.status(400).json({ error: 'Supply a job and one test intent or refund ID' });
   }
   try {
-    const result = await verify(req.user.id, jobId, intentId);
+    const result = await verify(req.user.id, jobId, reference);
     return res.status(result.code).json(result.body);
   } catch (err) {
     return next(err);

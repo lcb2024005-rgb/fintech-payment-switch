@@ -13,7 +13,7 @@ async function authenticate(req, res, next) {
     return res.status(401).json({ error: 'Invalid or expired access token' });
   }
   try {
-    const { rows: [user] } = await query('SELECT id,email FROM users WHERE id=$1 AND is_active', [decoded.id]);
+    const { rows: [user] } = await query('SELECT id,email,is_operator FROM users WHERE id=$1 AND is_active', [decoded.id]);
     if (!user) return res.status(401).json({ error: 'Account unavailable' });
     req.user = user;
     return next();

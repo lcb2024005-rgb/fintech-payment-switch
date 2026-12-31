@@ -30,6 +30,9 @@ const getBalance = async (req, res, next) => {
         userId: wallet.user_id,
         balance: Number(wallet.balance),
         availableBalance: Number(wallet.available),
+        topUpEnabled: ['development', 'test'].includes(config.env),
+        operator: req.user.is_operator === true,
+        provider: config.provider,
         currency: wallet.currency,
         updatedAt: wallet.updated_at,
       },
@@ -101,4 +104,29 @@ async function getStatement(req, res, next) {
   }
 }
 
-module.exports = { getBalance, topUp, getStatement };
+// Use posting timestamps, not request timestamps or the current history page.
+// A provider acknowledgement alone is not a movement of wallet funds.
+async function cashFlow(req, res, next) {
+  try {
+    const { rows } = await query(
+      `WITH bounds AS (
+         SELECT ((now() AT TIME ZONE 'UTC')::date - 29)::timestamp AT TIME ZONE 'UTC' AS since
+       ), movements AS (
+         SELECT settled_at AS posted, recipient_id = $1 AS incoming, amount
+         FROM settlements, bounds
+         WHERE (sender_id = $1 OR recipient_id = $1) AND settled_at >= since
+         UNION ALL
+         SELECT created_at, true, amount FROM ledger_entries, bounds
+         WHERE recipient_id = $1 AND type = 'topup' AND status = 'completed' AND created_at >= since
+       )
+       SELECT to_char(posted AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
+              COALESCE(SUM(amount) FILTER (WHERE incoming), 0) AS incoming,
+              COALESCE(SUM(amount) FILTER (WHERE NOT incoming), 0) AS outgoing
+       FROM movements GROUP BY day ORDER BY day`, [req.user.id]);
+    res.json({ days: rows });
+  } catch (err) {
+    next(err);
+  }
+}
+
+module.exports = { getBalance, topUp, getStatement, cashFlow };

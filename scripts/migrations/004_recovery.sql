@@ -1,13 +1,11 @@
 BEGIN;
+-- Apply after 003_operations.sql.
 -- Stop writers before upgrading. A snapshot records what we observed during the
 -- upgrade. No transition times are inferred for already existing payments.
 ALTER TABLE ledger_entries DROP CONSTRAINT IF EXISTS valid_status;
 ALTER TABLE ledger_entries ADD CONSTRAINT valid_status CHECK (status IN
   ('pending','processing','completed','failed','refunded','approved','blocked','settled','canceled'));
 
-ALTER TABLE ledger_entries ADD COLUMN IF NOT EXISTS original_payment_id uuid REFERENCES settlements(payment_id);
-CREATE INDEX IF NOT EXISTS refunds_by_payment ON ledger_entries(original_payment_id) INCLUDE (amount)
-  WHERE original_payment_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS open_wallet_debits ON ledger_entries(sender_id) INCLUDE (amount)
   WHERE type IN ('payment','refund') AND metadata->>'flow'='v2'
     AND status IN ('pending','approved','processing','completed');
@@ -35,7 +33,7 @@ CREATE INDEX IF NOT EXISTS payment_events_order ON payment_events(payment_id,seq
 
 INSERT INTO payment_events(payment_id,status,snapshot)
   SELECT payment_id,status,true FROM ledger_entries
-  WHERE type='payment' AND metadata->>'flow'='v2'
+  WHERE type IN ('payment','refund') AND metadata->>'flow'='v2'
   ON CONFLICT (payment_id,status) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS payment_reviewers (
@@ -66,24 +64,26 @@ CREATE INDEX IF NOT EXISTS callbacks_by_payment ON provider_callbacks(payment_id
 
 CREATE INDEX IF NOT EXISTS failed_charge_jobs ON outbox_events((payload->>'paymentId'),created_at)
   WHERE event_type='charge' AND status='failed';
-CREATE INDEX IF NOT EXISTS due_charge_jobs ON outbox_events(next_attempt_at,created_at)
-  WHERE event_type='charge' AND status='pending';
-CREATE INDEX IF NOT EXISTS due_stream_jobs ON outbox_events(next_attempt_at,created_at)
-  WHERE event_type<>'charge' AND status='pending';
+CREATE INDEX IF NOT EXISTS due_provider_jobs ON outbox_events(next_attempt_at,created_at)
+  WHERE event_type IN ('charge','refund') AND status='pending';
+CREATE INDEX IF NOT EXISTS due_publications ON outbox_events(next_attempt_at,created_at)
+  WHERE event_type NOT IN ('charge','refund') AND status='pending';
 CREATE INDEX IF NOT EXISTS oldest_reservation ON ledger_entries(created_at)
   WHERE type IN ('payment','refund') AND metadata->>'flow'='v2'
     AND status IN ('pending','approved','processing','completed');
 
--- Old dispatchers also quarantined jobs with a known reference. Reading that
--- exact intent is safe. Never requeue an unbound provider create on upgrade.
+-- A late reply can leave a failed job with a known provider reference.
+-- Only resume lookups. Never requeue an unbound create on upgrade.
 UPDATE outbox_events e SET status='pending',next_attempt_at=now()
-FROM ledger_entries p WHERE e.event_type='charge' AND e.status='failed'
-  AND e.payload->>'paymentId'=p.payment_id::text AND p.type='payment'
+FROM ledger_entries p WHERE e.status='failed'
+  AND e.payload->>'paymentId'=p.payment_id::text
   AND p.metadata->>'flow'='v2' AND p.status='processing'
-  AND p.stripe_payment_intent_id IS NOT NULL;
+  AND ((e.event_type='charge' AND p.type='payment' AND p.stripe_payment_intent_id IS NOT NULL)
+    OR (e.event_type='refund' AND p.type='refund' AND p.provider_refund_id IS NOT NULL));
 UPDATE outbox_events e SET status='processed',processed_at=now()
-FROM ledger_entries p WHERE e.event_type='charge' AND e.status='failed'
-  AND e.payload->>'paymentId'=p.payment_id::text AND p.type='payment'
+FROM ledger_entries p WHERE e.status='failed'
+  AND e.payload->>'paymentId'=p.payment_id::text
+  AND ((e.event_type='charge' AND p.type='payment') OR (e.event_type='refund' AND p.type='refund'))
   AND p.metadata->>'flow'='v2' AND p.status IN ('settled','completed','failed');
 
 CREATE OR REPLACE FUNCTION prevent_history_edit() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -91,6 +91,8 @@ BEGIN
   RAISE EXCEPTION '% is append only', TG_TABLE_NAME USING ERRCODE='23514';
 END $$;
 CREATE OR REPLACE TRIGGER protect_payment_events BEFORE UPDATE OR DELETE ON payment_events
+  FOR EACH ROW EXECUTE FUNCTION prevent_history_edit();
+CREATE OR REPLACE TRIGGER protect_activity BEFORE UPDATE OR DELETE ON payment_activity
   FOR EACH ROW EXECUTE FUNCTION prevent_history_edit();
 CREATE OR REPLACE TRIGGER protect_reviews BEFORE UPDATE OR DELETE ON review_attempts
   FOR EACH ROW EXECUTE FUNCTION prevent_history_edit();
@@ -105,10 +107,13 @@ CREATE OR REPLACE FUNCTION track_payment() RETURNS trigger LANGUAGE plpgsql AS $
 BEGIN
   IF TG_OP='UPDATE' THEN
     IF (NEW.payment_id,NEW.sender_id,NEW.recipient_id,NEW.amount,NEW.currency,NEW.type,
-        NEW.metadata,NEW.idempotency_key,NEW.created_at,NEW.description,NEW.ip_address)
+        NEW.metadata-'blockReason',NEW.idempotency_key,NEW.created_at,NEW.description,NEW.ip_address)
        IS DISTINCT FROM
        (OLD.payment_id,OLD.sender_id,OLD.recipient_id,OLD.amount,OLD.currency,OLD.type,
-        OLD.metadata,OLD.idempotency_key,OLD.created_at,OLD.description,OLD.ip_address)
+        OLD.metadata-'blockReason',OLD.idempotency_key,OLD.created_at,OLD.description,OLD.ip_address)
+       OR (NEW.metadata IS DISTINCT FROM OLD.metadata AND
+           (OLD.status<>'pending' OR NEW.status<>'blocked' OR
+            COALESCE(NEW.metadata->>'blockReason','') NOT IN ('hourly_limit','fraud_score')))
        OR NEW.original_payment_id IS DISTINCT FROM OLD.original_payment_id
        OR (OLD.fraud_score IS NOT NULL AND NEW.fraud_score IS DISTINCT FROM OLD.fraud_score)
        OR (OLD.stripe_payment_intent_id IS NOT NULL AND
@@ -125,7 +130,7 @@ BEGIN
   ELSIF NEW.status<>'pending' THEN
     RAISE EXCEPTION 'Payments must start pending' USING ERRCODE='23514';
   END IF;
-  IF NEW.original_payment_id IS NOT NULL OR NEW.sender_id IS NULL OR NEW.recipient_id IS NULL OR NEW.sender_id=NEW.recipient_id
+  IF NEW.provider_refund_id IS NOT NULL OR NEW.original_payment_id IS NOT NULL OR NEW.sender_id IS NULL OR NEW.recipient_id IS NULL OR NEW.sender_id=NEW.recipient_id
      OR NEW.currency<>'USD' OR NOT (NEW.amount BETWEEN 0.50 AND 999999.99)
      OR NEW.fraud_score NOT BETWEEN 0 AND 1
      OR (NEW.status IN ('approved','processing','completed','settled','failed') AND NEW.fraud_score IS NULL)
@@ -157,6 +162,13 @@ CREATE OR REPLACE TRIGGER record_payment_change AFTER UPDATE ON ledger_entries
   FOR EACH ROW WHEN ((OLD.type='payment' AND OLD.metadata->>'flow'='v2')
                   OR (NEW.type='payment' AND NEW.metadata->>'flow'='v2')) EXECUTE FUNCTION track_payment();
 
+-- The earlier simulated-only preview had no provider_refund_id column.
+-- Preserve its completed reversals when upgrading a preview database.
+DROP TRIGGER IF EXISTS record_refund_change ON ledger_entries;
+UPDATE ledger_entries SET provider_refund_id='sim_refund_'||payment_id
+ WHERE type='refund' AND metadata->>'flow'='v2' AND metadata->>'provider'='simulated'
+   AND status IN ('completed','settled') AND provider_refund_id IS NULL;
+
 -- A refund is a new compensating posting. Neither its direction nor its cap
 -- comes from the request or Redis. Hold the original row through the cap check.
 CREATE OR REPLACE FUNCTION track_refund() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -164,32 +176,46 @@ DECLARE
   original_amount numeric;
 BEGIN
   IF TG_OP='UPDATE' THEN
-    IF OLD.status<>'completed' OR NEW.status<>'settled'
-       OR (to_jsonb(OLD)-'status') IS DISTINCT FROM (to_jsonb(NEW)-'status')
-       OR NOT EXISTS (
-         SELECT FROM settlements s WHERE s.payment_id=NEW.payment_id AND s.amount=NEW.amount
-           AND s.sender_id=NEW.sender_id AND s.recipient_id=NEW.recipient_id
-           AND s.currency=NEW.currency AND s.fraud_score IS NULL
-       ) THEN
-      RAISE EXCEPTION 'Invalid refund settlement' USING ERRCODE='23514';
+    IF NEW IS NOT DISTINCT FROM OLD THEN RETURN NEW; END IF;
+    IF (to_jsonb(OLD)-'status'-'provider_refund_id') IS DISTINCT FROM
+       (to_jsonb(NEW)-'status'-'provider_refund_id')
+       OR (OLD.provider_refund_id IS NOT NULL AND NEW.provider_refund_id IS DISTINCT FROM OLD.provider_refund_id)
+       OR NEW.provider_refund_id IS NULL
+       OR NOT ((OLD.status='approved' AND NEW.status IN ('processing','completed','failed'))
+            OR (OLD.status='processing' AND NEW.status IN ('completed','failed'))
+            OR (OLD.status='completed' AND NEW.status='settled')) THEN
+      RAISE EXCEPTION 'Invalid refund transition' USING ERRCODE='23514';
+    END IF;
+    IF NEW.status='settled' AND NOT EXISTS (
+      SELECT FROM settlements s WHERE s.payment_id=NEW.payment_id AND s.amount=NEW.amount
+        AND s.sender_id=NEW.sender_id AND s.recipient_id=NEW.recipient_id
+        AND s.currency=NEW.currency AND s.fraud_score IS NULL
+    ) THEN
+      RAISE EXCEPTION 'Missing reversing settlement' USING ERRCODE='23514';
     END IF;
   ELSE
     SELECT p.amount INTO original_amount FROM ledger_entries p
       JOIN settlements s USING(payment_id)
       WHERE p.payment_id=NEW.original_payment_id AND p.type='payment' AND p.status='settled'
-        AND p.metadata->>'flow'='v2' AND p.metadata->>'provider'='simulated'
+        AND p.metadata->>'flow'='v2' AND p.metadata->>'provider'=NEW.metadata->>'provider'
+        AND p.metadata->>'provider' IN ('simulated','stripe-test') AND p.stripe_payment_intent_id IS NOT NULL
         AND p.sender_id=NEW.recipient_id AND p.recipient_id=NEW.sender_id
         AND s.sender_id=p.sender_id AND s.recipient_id=p.recipient_id AND s.amount=p.amount
         AND s.currency=p.currency AND p.currency='USD'
       FOR NO KEY UPDATE OF p;
-    IF original_amount IS NULL OR NEW.status<>'completed' OR NEW.currency<>'USD'
-       OR NEW.metadata->>'provider' IS DISTINCT FROM 'simulated'
-       OR NEW.stripe_payment_intent_id IS NOT NULL OR NEW.fraud_score IS NOT NULL
-       OR (SELECT sum(amount) FROM ledger_entries WHERE original_payment_id=NEW.original_payment_id)>original_amount THEN
+    IF original_amount IS NULL OR NEW.status<>'approved' OR NEW.currency<>'USD'
+       OR NEW.provider_refund_id IS NOT NULL OR NEW.stripe_payment_intent_id IS NOT NULL OR NEW.fraud_score IS NOT NULL
+       OR (SELECT sum(amount) FROM ledger_entries WHERE original_payment_id=NEW.original_payment_id
+             AND type='refund' AND status<>'failed')>original_amount THEN
       RAISE EXCEPTION 'Invalid refund or amount exceeds settlement' USING ERRCODE='23514';
     END IF;
   END IF;
   INSERT INTO payment_events(payment_id,status) VALUES (NEW.payment_id, NEW.status);
+  IF NEW.status IN ('processing','completed','failed') THEN
+    UPDATE outbox_events SET status=CASE WHEN NEW.status='processing' THEN 'pending' ELSE 'processed' END,
+      next_attempt_at=now(),processed_at=CASE WHEN NEW.status<>'processing' THEN now() END
+    WHERE event_type='refund' AND status='failed' AND payload->>'paymentId'=NEW.payment_id::text;
+  END IF;
   RETURN NEW;
 END $$;
 CREATE OR REPLACE TRIGGER record_new_refund AFTER INSERT ON ledger_entries

@@ -14,10 +14,10 @@ global:
     cluster: "fintech-gateway"
     environment: "development"
 
-# ── Scrape Targets ────────────────────────────────────────────────────────────
 rule_files:
-  - /etc/prometheus/payment-alerts.yml
+  - "payment-alerts.yml"
 
+# ── Scrape Targets ────────────────────────────────────────────────────────────
 scrape_configs:
   # Node.js API Gateway
   - job_name: "gateway"

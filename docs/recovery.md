@@ -54,8 +54,8 @@ Wait-DemoSettlement $r.refund.id
 (Invoke-RestMethod "$api/wallets/$($alice.user.id)/statement?limit=5" -Headers $auth).entries
 ```
 
-- The API accepts a positive amount with up to two decimal places. One cent is the smallest refund. The original recipient is the only authorized caller. The payment fixes both wallets and USD currency.
-- The gateway locks the original, locks wallets in user ID order and rechecks both limits. All accepted portions count toward the cap, including those waiting for settlement. Insufficient funds or excess amounts return `422`. A payment in the wrong state or a Stripe payment returns `409`.
+- The simulator accepts an amount-only request and returns 201 after simulated confirmation. Include a nonempty `reason` for the full asynchronous provider flow in either mode. That path returns 202 with a refund ID. The API accepts a positive amount with up to two decimal places. One cent is the smallest refund. The original recipient is the only authorized caller. The payment fixes both wallets and USD currency.
+- The gateway locks the original, locks wallets in user ID order and rechecks both limits. All accepted portions count toward the cap, including those waiting for settlement. Insufficient funds return `422`. Exceeding the cap returns `409` for asynchronous requests and `422` for the simulator shortcut. An open dispute or a provider mismatch returns `409`.
 - Each successful write has a durable key scoped to its user and operation. Reuse that key to retry the same URL and body. A different original payment with that key returns `409`.
 - `GET /wallets/:id/statement` returns signed decimal strings. Pass the last response's `next` value as `before` for the next page. The query orders by posting timestamp and payment ID. Pending reservations are visible on the balance endpoint.
 - To cancel before approval, send `POST /payments/:id/cancel` as the sender with a new idempotency key. The cancellation and the fraud decision compete for the same row. A later cancellation receives `409`. Only the winner can change the state.
@@ -64,12 +64,12 @@ The `account_postings` view projects two signed legs per settlement. Every top-u
 
 ## Provider review
 
-The 23-hour limit is a local safeguard for Stripe test **creates**. Every attempt uses `payment:<internal UUID>` as its provider request key. A bound intent can be retrieved past that limit. An unknown outcome remains reserved. A failed charge job is the review case.
+The 23-hour limit is a local safeguard for Stripe test **creates**. The request key is `payment:<payment UUID>` or `refund:<refund UUID>`. A bound reference can be retrieved past that limit. An unknown outcome remains reserved. The failed job itself is the review case.
 
 1. A database administrator grants a separate active account access by inserting its user UUID into `payment_reviewers(user_id)`. No public endpoint grants this permission. Removing the row revokes access. Neither participant can review their own transfer.
 2. With that account's Bearer token, call `GET /api/v1/reviews`. Pages contain at most 50 rows. Pass `next` as `?after=`. The response includes the job ID, payment ID, amount and up to five signed callback references. A reference is a lead for investigation.
-3. Check the test provider's record. Call `POST /api/v1/reviews/:jobId/verify` with `{"intentId":"pi_..."}`. The gateway retrieves that intent from the configured Stripe test account. There is no endpoint to force success, release funds by hand or submit a new charge.
-4. Verification checks the reference, test mode, internal payment UUID, currency, original amount and received amount. A success queues settlement. A zero-received cancellation releases the reservation. The gateway rechecks reviewer access and the payment under lock after the network call.
+3. Check the test provider's record. Call `POST /api/v1/reviews/:jobId/verify` with `{"intentId":"pi_..."}` for a charge or `{"refundId":"re_..."}` for a refund. The gateway retrieves that object from the configured Stripe test account. There is no endpoint to force success, release funds by hand or submit a new charge.
+4. Verification checks the reference, test mode, internal payment UUID, currency, original amount and received amount. A success queues settlement. A zero-received charge cancellation releases the reservation. For a refund, the reference must match the original payment intent, refund UUID, currency and amount. A confirmed refund failure or cancellation releases the return hold and reopens any associated approved dispute. The gateway rechecks reviewer access and the payment under lock after the network call.
 5. A mismatched or unfinished intent returns `409`. An unavailable lookup returns `503`. Both preserve the reservation and record the attempt. An already closed, inaccessible or missing case returns `404`. Concurrent successful reviews can resolve a case once.
 
 A signed final webhook is reduced to event ID, payment and intent IDs, cents, outcome and receipt time. It cannot establish the initial binding. If it arrives early, the binding transaction checks the inbox for an exact match. Two conflicting early outcomes leave the worker polling. Neither the raw webhook nor a client secret goes into the inbox.
@@ -90,21 +90,25 @@ Prometheus evaluates the [alert rules](../infra/monitoring/payment-alerts.yml) a
 
 | Signal | First action |
 | --- | --- |
-| `PaymentDispatchOverdue` | Inspect worker probes, expired leases and database connections. |
-| `StalledWalletReservation` | Run reconciliation, inspect the last event and check the corresponding consumer group. |
-| `PaymentReviewRequired` | Find a verified provider receipt. Leave unmatched cases reserved. |
-| `PaymentMetricsUnavailable` | Check gateway health and access to the database. |
+| `PaymentDispatchDelayed` | Inspect worker probes, expired leases and database connections. |
+| `PaymentWorkerDown` | Check fraud and ledger heartbeats, Redis connectivity and worker logs. |
+| `PaymentStalled` | Run reconciliation, inspect the last event and check the corresponding consumer group. |
+| `PaymentDeliveryFailed` | Inspect dead letters and failed jobs. Find a verified provider receipt and keep unmatched cases reserved. |
+| `PaymentMonitoringUnavailable` | Check gateway health and access to the database. |
 
 ## Upgrade
 
-For an existing v2 database, stop all writers, preserve the queues and take a restorable snapshot. Test on a staging copy first. For v1 start with [migration 002](payment-integrity.md#upgrading-an-existing-database). Fresh installs include both migrations in `scripts/init.sql`.
+For an existing v2 database, stop all writers, preserve the queues and take a restorable snapshot. Test on a staging copy first. For v1 start with [migration 002](payment-integrity.md#upgrading-an-existing-database). Fresh Compose volumes run `scripts/init.sql`, then migrations 003 and 004. Run both migrations manually after the base schema if provisioning without Compose.
 
 ```powershell
-psql "$env:DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/migrations/003_recovery.sql
+psql "$env:DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/migrations/003_operations.sql
+if ($LASTEXITCODE -ne 0) { throw 'Migration 003 failed' }
+psql "$env:DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/migrations/004_recovery.sql
+if ($LASTEXITCODE -ne 0) { throw 'Migration 004 failed' }
 npm.cmd --prefix gateway run reconcile
 ```
 
-Migration 003 runs in a transaction and can be repeated. It takes table locks. It adds a single `snapshot: true` observation for existing v2 states. Its timestamp is the migration time. It requeues lookups for bound processing intents and retires stale failed jobs for final payments. Unknown creates stay quarantined. Investigate reconciliation output before resuming. Deploy all writers together. Rolling back after new postings requires reconciling the snapshot with intervening provider activity and refunds.
+Both migrations are transactional and repeatable. Migration 004 installs the history and transition checks. It takes table locks. It adds a single `snapshot: true` observation for existing v2 states. Its timestamp is the migration time. It resumes lookups for processing charges and refunds with known provider references and retires stale failed jobs for final outcomes. Unknown creates stay quarantined. Investigate reconciliation output before resuming. Deploy all writers together. Rolling back after new postings requires reconciling the snapshot with intervening provider activity and refunds.
 
 The SQL triggers guard against application mistakes. The demo shares a database owner across services. Administrative access can bypass these controls. Protect the database and use only disposable test funds.
 

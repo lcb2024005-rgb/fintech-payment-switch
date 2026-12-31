@@ -14,7 +14,7 @@ Object.assign(process.env, {
   STRIPE_SECRET_KEY: 'sk_test_offline', STRIPE_WEBHOOK_SECRET: 'whsec_offline',
 });
 const messages = [];
-const redis = { eval: async () => 1, get: async () => null, xadd: async (...args) => messages.push(args) };
+const redis = { eval: async () => 1, get: async () => null, xlen: async () => 0, xadd: async (...args) => messages.push(args) };
 require.cache[gateway.resolve('./src/config/redis')] = { exports: { redis, healthCheck: async () => true } };
 const { pool } = gateway('./src/config/database');
 const stripe = gateway('./src/config/stripe');
@@ -51,7 +51,9 @@ const receipt = id => ({id:'pi_recovered', metadata:{internal_payment_id:id}, cu
 beforeEach(async () => {
   messages.length = 0;
   await pool.query('CREATE SCHEMA ' + schema);
-  await pool.query(source('init.sql'));
+  for (const file of ['init.sql','migrations/003_operations.sql','migrations/004_recovery.sql']) {
+    await pool.query(source(file));
+  }
   for (const id of [alice,bob,reviewer,stranger]) {
     await pool.query("INSERT INTO users(id,email,password_hash) VALUES($1,$2,'unused')",[id,id+'@test.invalid']);
     await pool.query("INSERT INTO wallets(user_id,balance) VALUES($1,$2)",[id,id===alice?100:0]);
@@ -66,8 +68,7 @@ after(async () => { await ledger.close(); await pool.end(); });
 test('upgrading twice preserves the original lifecycle without inventing events', async () => {
   const id = await create();
   await approve(id);
-  const migration = source('migrations/003_recovery.sql');
-  assert.ok(source('init.sql').trimEnd().endsWith(migration.trimEnd()));
+  const migration = source('migrations/004_recovery.sql');
   await pool.query(migration);
   await pool.query(migration);
   const response = await get(alice,'/payments/'+id+'/events');
@@ -81,9 +82,10 @@ test('a legacy snapshot and a previously quarantined bound intent survive upgrad
   try {
     await db.query('CREATE SCHEMA ' + old);
     await db.query('SET search_path TO ' + old + ',public');
-    const migration = source('migrations/003_recovery.sql');
+    const migration = source('migrations/004_recovery.sql');
     const bootstrap = source('init.sql');
-    await db.query(bootstrap.slice(0,bootstrap.indexOf(migration.trimEnd())));
+    await db.query(bootstrap);
+    await db.query(source('migrations/003_operations.sql'));
     const id = randomUUID();
     await db.query("INSERT INTO users(id,email,password_hash) VALUES ($1,'a','x'),($2,'b','x')",[alice,bob]);
     await db.query(`INSERT INTO ledger_entries(payment_id,sender_id,recipient_id,type,amount,status,metadata,
@@ -306,6 +308,99 @@ test('a failed lookup preserves the hold, and a verified cancellation releases i
   assert.equal(await available(),100);
   assert.equal((await one("SELECT count(*) FROM outbox_events WHERE event_type='settlement'")).count,'0');
   assert.deepEqual(await require('../../scripts/reconcile_ledger').reconcile(pool),[]);
+});
+
+test('upgrade resumes only known refund lookups, keeps unknown creates held and retires stale jobs', async () => {
+  const original = await create();
+  await approve(original);
+  stripe.paymentIntents.create = async () => receipt(original);
+  await processBatch('charges');
+  await ledger.settle({payment_id:original});
+  const requestRefund = async amount => {
+    const response = await post(bob,'/payments/'+original+'/refunds',{amount,reason:'Returned item'});
+    assert.equal(response.status,202,response.text);
+    return response.body.refund.id;
+  };
+  const known = await requestRefund('2.34');
+  const unknown = await requestRefund('1.00');
+  await pool.query("UPDATE ledger_entries SET status='processing', provider_refund_id='re_bound' WHERE payment_id=$1",[known]);
+  const quarantineRefunds = () => pool.query(`UPDATE outbox_events SET status='failed',created_at=now()-interval '2 days'
+    WHERE event_type='refund'`);
+  const jobStatus = async id => (await one(`SELECT status FROM outbox_events
+    WHERE event_type='refund' AND payload->>'paymentId'=$1`,id)).status;
+  const migration = source('migrations/004_recovery.sql');
+  await quarantineRefunds();
+  await pool.query(migration);
+  assert.equal(await jobStatus(known),'pending');
+  assert.equal(await jobStatus(unknown),'failed');
+  const lookups = [];
+  let creates = 0;
+  stripe.refunds.create = async () => { creates++; throw Error('Unexpected create'); };
+  stripe.refunds.retrieve = async id => {
+    lookups.push(id);
+    return {id,metadata:{refundId:known},status:'succeeded',payment_intent:'pi_recovered',currency:'usd',amount:234};
+  };
+  await processBatch('charges');
+  assert.deepEqual(lookups,['re_bound']);
+  assert.equal(creates,0);
+  assert.equal(await state(known),'completed');
+  await quarantineRefunds();
+  await pool.query(migration);
+  assert.equal(await jobStatus(known),'processed');
+  assert.equal(await jobStatus(unknown),'failed');
+  assert.equal(await state(unknown),'approved');
+  assert.equal(await bobFunds(),9);
+});
+
+test('a quarantined refund can be recovered only with a receipt matching its original intent', async () => {
+  const original = await create();
+  await approve(original);
+  stripe.paymentIntents.create = async () => receipt(original);
+  await processBatch('charges');
+  await ledger.settle({payment_id:original});
+  const response = await post(bob,'/payments/'+original+'/refunds',{amount:'2.34',reason:'Duplicate item'});
+  assert.equal(response.status,202,response.text);
+  const id = response.body.refund.id;
+  const job = (await one("SELECT id FROM outbox_events WHERE event_type='refund' AND payload->>'paymentId'=$1",id)).id;
+  await expire(job);
+  let creates = 0;
+  stripe.refunds.create = async () => { creates++; throw Error('Must never recreate an ambiguous refund'); };
+  await processBatch('charges');
+  assert.equal(creates,0);
+  await pool.query('INSERT INTO payment_reviewers(user_id) VALUES ($1),($2)',[reviewer,bob]);
+  const queue = await get(reviewer,'/reviews');
+  assert.equal(queue.body.reviews[0].operation,'refund');
+  const verify = user => post(user,'/reviews/'+job+'/verify',{refundId:'re_recovered'});
+  assert.equal((await verify(bob)).status,404);
+  const result = {id:'re_recovered',metadata:{refundId:id},status:'succeeded',payment_intent:'pi_recovered',
+    currency:'usd',amount:234,livemode:false};
+  for (const bad of [{amount:235},{metadata:{refundId:original}},{payment_intent:'pi_different'},
+    {livemode:true},{status:'pending'},{id:'re_wrong'}]) {
+    stripe.refunds.retrieve = async () => ({...result,...bad});
+    assert.equal((await verify(reviewer)).status,409);
+  }
+  assert.equal(await state(id),'approved');
+  assert.equal(await bobFunds(),10);
+  stripe.refunds.retrieve = async () => result;
+  const race = await Promise.all([verify(reviewer),verify(reviewer)]);
+  assert.deepEqual(race.map(r=>r.status).sort(),[200,404]);
+  assert.equal(await state(id),'completed');
+  assert.equal((await one('SELECT status FROM outbox_events WHERE id=$1',job)).status,'processed');
+  assert.equal((await one("SELECT count(*) FROM outbox_events WHERE event_type='settlement' AND payload->>'paymentId'=$1",id)).count,'1');
+  await ledger.settle({payment_id:id});
+  assert.equal(await available(),90);
+  assert.deepEqual((await get(alice,'/payments/'+id+'/events')).body.events.map(e=>e.status),['approved','settling','settled']);
+  assert.deepEqual(await require('../../scripts/reconcile_ledger').reconcile(pool),[]);
+});
+
+test('the database accepts fraud block reasons without permitting other metadata edits', async () => {
+  const id = await create();
+  await assert.rejects(pool.query(`UPDATE ledger_entries SET status='blocked',
+      metadata=metadata || '{"provider":"simulated","blockReason":"fraud_score"}' WHERE payment_id=$1`,[id]),{code:'23514'});
+  await pool.query(`UPDATE ledger_entries SET status='blocked',fraud_score=.3,
+      metadata=metadata || '{"blockReason":"hourly_limit"}' WHERE payment_id=$1`,[id]);
+  assert.equal((await get(alice,'/payments/'+id)).body.payment.blockReason,'hourly_limit');
+  assert.equal(await available(),100);
 });
 
 test('a late response after lease takeover closes quarantine exactly once', async () => {

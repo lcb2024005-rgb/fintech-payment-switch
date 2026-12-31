@@ -37,19 +37,21 @@ async function settle({ payment_id: id }) {
       return true;
     }
     const { sender_id: sender, recipient_id: recipient, amount, currency, fraud_score: score } = entry;
-    if (!sender || !recipient || sender === recipient || currency !== 'USD') {
-      throw Error('Invalid settlement accounts');
-    }
+    if (!sender || !recipient || sender === recipient || currency !== 'USD') throw Error('Invalid wallets');
     if (entry.type === 'refund') {
-      // Re-read the settled transfer. A refund can only move money back to
-      // its original sender and has no independent Stripe or fraud evidence.
-      const origin = await client.query(
-        `SELECT 1 FROM settlements s JOIN ledger_entries p USING(payment_id)
-         WHERE s.payment_id=$1 AND s.sender_id=$2 AND s.recipient_id=$3 AND s.currency='USD'
-           AND p.type='payment' AND p.status='settled' AND p.metadata->>'provider'='simulated'
-           AND s.amount >= (SELECT sum(amount) FROM ledger_entries WHERE original_payment_id=$1)`,
+      // Serialize partial returns on the original settlement and check the cap
+      // independently of the gateway before posting either balance.
+      const original = await client.query(
+        `SELECT payment_id FROM settlements WHERE payment_id=$1 AND sender_id=$2
+           AND recipient_id=$3 AND currency='USD' FOR UPDATE`,
         [entry.original_payment_id, recipient, sender]);
-      if (!origin.rowCount || entry.metadata.provider !== 'simulated') throw Error('Invalid refund evidence');
+      if (!entry.provider_refund_id || !original.rowCount) throw Error('Missing refund evidence');
+      const remaining = await client.query(
+        `SELECT 1 FROM settlements s WHERE payment_id=$1 AND amount >= $2::numeric + (
+          SELECT COALESCE(sum(r.amount),0) FROM ledger_entries r
+          WHERE r.original_payment_id=s.payment_id AND r.status='settled')`,
+        [entry.original_payment_id, amount]);
+      if (!remaining.rowCount) throw Error('Refund cap exceeded');
     } else if (!entry.stripe_payment_intent_id || score == null) {
       throw Error('Missing settlement evidence');
     }

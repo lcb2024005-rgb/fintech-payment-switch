@@ -8,7 +8,7 @@
     "worker": "node src/worker.js",
     "dev": "node --watch src/server.js",
     "test": "jest --coverage --runInBand --detectOpenHandles",
-    "test:integration": "node --test --test-concurrency=1 ../tests/integration/payments.test.cjs ../tests/integration/recovery.test.cjs",
+    "test:integration": "node --test --test-concurrency=1 ../tests/integration/payments.test.cjs ../tests/integration/operations.test.cjs ../tests/integration/hardening.test.cjs ../tests/integration/recovery.test.cjs",
     "lint": "eslint src/ --ext .js",
     "lint:fix": "eslint src/ --ext .js --fix",
     "test:pipeline": "node --test ../tests/integration/pipeline.test.cjs",

@@ -16,5 +16,6 @@ const authRateLimiter = rateLimiter({
 router.post('/register', authRateLimiter, authController.register);
 router.post('/login', authRateLimiter, authController.login);
 router.post('/refresh', rateLimiter({ keyPrefix: 'ratelimit:refresh', maxRequests: 30 }), authController.refresh);
+router.post('/logout', rateLimiter({ keyPrefix: 'ratelimit:logout', maxRequests: 30 }), authController.logout);
 
 module.exports = router;

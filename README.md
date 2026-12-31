@@ -22,15 +22,40 @@ The Node.js gateway reserves funds, the Python fraud engine scores a payment, an
 | Funds spent twice while a payment is under review | **Reservations.** Available balance subtracts every open payment. Funds move only at settlement. |
 | A worker crashes mid-message | **At-least-once consumers** on Redis Streams consumer groups. `XAUTOCLAIM` recovers idle messages; poison messages go to a dead-letter stream. |
 | The same settlement is delivered twice, or concurrently | The ledger locks the payment row, re-reads every financial field from PostgreSQL and inserts one `settlements` row per payment (unique constraint). Stream contents are treated as untrusted hints. |
+| A large transfer is split to stay under the fraud threshold | **Hourly send limit.** The fraud worker locks the sender's wallet and totals approved payments before approving another. Parallel workers cannot each approve a part. |
 | Two opposing transfers deadlock | Wallets are always locked in `user_id` order. |
 | Floating-point money errors | Strict decimal parsing into integer cents at the API boundary; `NUMERIC` in PostgreSQL. |
 | Silent ledger drift | A read-only **reconciler** rebuilds every balance from opening credits and settlements and flags mismatches. |
 | A signed webhook arrives before the charge response | A durable inbox deduplicates events and matches the independently bound intent ID and amount. |
 | A worker disappears after calling the provider | Workers poll known references even after the create window closes. Unknown outcomes go to an audited review queue. |
 | A slow provider blocks delivery | Separate, horizontally scalable publishers and charge workers claim disjoint sets of jobs with `SKIP LOCKED`. |
-| Multiple refunds arrive at once | The recipient can refund a simulated transfer in parts. Row locks enforce the original amount and available funds. Each part has its own settlement. |
+| Multiple refunds arrive at once | The recipient can refund a settled transfer in parts. Row locks enforce the original amount and available funds. Each part has its own settlement. |
 
 The [payment integrity review](docs/payment-integrity.md) records the original defects, the fixes and the evidence for each.
+
+## Try the wallet
+
+![Switch wallet dashboard showing sample balances, cash flow and transaction status](docs/wallet-preview.png)
+
+**[Open the live demo](https://lcb2024005-rgb.github.io/fintech-payment-switch/)**. It runs in your browser with sample data and has no gateway behind it.
+
+Or open [gateway/public/index.html](gateway/public/index.html) locally in a browser for a **demo wallet**. The sample data and transfers stay in that tab and reset on reload. This view works without Docker, Node or a network connection.
+
+For a **gateway-backed wallet**, follow [Quick start](#quick-start) and open [the local gateway](http://127.0.0.1:3000/). Sign in as `alice@fintech.test` with `password123` after seeding, or register a new account and use **Add money** in development. The gateway serves the frontend directly from `gateway/public`. No separate build or CORS configuration is needed.
+
+1. Open a second tab as Bob and copy his **Account ID** from the balance card. Payments use the user ID, which differs from the wallet ID.
+2. In Alice's tab, select **Send money**, paste Bob's ID, enter a USD amount and review the details. **Recipients** lets you label IDs for the current session.
+3. Watch the receipt update through settlement. If confirmation times out, **Retry** on that same screen reuses the request key. After leaving or reloading the screen, check history before starting another transfer.
+
+Cash flow includes completed top-ups and settled transfers by posting date in UTC. Transaction rows show local creation times. Session tokens and recipient labels live in browser memory and clear on sign-out or reload. The simulator and Stripe test mode both use test funds.
+
+## Operations and refunds
+
+Open **Operations** in the local demo to explore disputes, fraud review, failed transfers, worker alerts, the activity log and ledger reconciliation. In the connected app, operators need an explicit database grant. Everyone starts with ordinary wallet access. See [setup, roles and alert response](docs/operations.md).
+
+![Operator queues with consumer status and a delayed payment alert](docs/operations-preview.png)
+
+From a settled payment receipt, the recipient can issue a full or partial refund. The sender can open one dispute for the outstanding amount. An independent operator can reject it or approve a refund of the remaining amount. Each return creates its own reservation, provider job and reversing settlement. The original payment stays settled.
 
 ## Architecture
 
@@ -48,9 +73,9 @@ flowchart LR
   I --> P[Stream publisher]
   P -->|ledger:settlements| J[Ledger service]
   J --> K[One atomic debit and credit]
-  H -->|unknown after 23h| Q[Reviewer queue]
+  H -->|no reference after 23h| Q[Reviewer queue]
   Q -->|read existing intent| H
-  B -->|simulated refund| I
+  B -->|refund reservation| G
 ```
 
 PostgreSQL is the source of truth for the payment, the fraud decision, the provider reference and the settlement. Redis carries only a payment ID. Consumers load the amount and accounts from the database, so a forged or replayed stream message cannot redirect funds. The ledger service is the only code that posts a transfer between wallets.
@@ -60,7 +85,7 @@ PostgreSQL is the source of truth for the payment, the fraud decision, the provi
 | `pending` | Waiting for fraud review | Reserved from available funds |
 | `approved` | Waiting for provider submission or retry | Reserved |
 | `processing` | Provider intent still open | Reserved |
-| `settling` | Provider confirmed success | Reserved until posting |
+| `settling` | Provider confirmed payment or refund | Reserved until posting |
 | `settled` | Both wallets and the settlement record committed | Posted once |
 | `canceled` | Sender canceled before fraud approval | Reservation released |
 | `blocked` or `failed` | Fraud rejection or confirmed provider failure | Reservation released |
@@ -129,13 +154,17 @@ All routes begin with `/api/v1`. Send the login token as `Authorization: Bearer 
 | --- | --- |
 | POST `/auth/register`, `/auth/login` | Email and password authentication (rate-limited) |
 | POST `/auth/refresh` | Rotate a single-use refresh token |
+| POST `/auth/logout` | Revoke a refresh token. Issued access tokens stay valid until they expire (15 minutes by default). |
 | POST `/payments` | Create a reservation; requires `Idempotency-Key` |
 | POST `/payments/:id/cancel` | Sender cancels a pending payment with `Idempotency-Key` |
-| POST `/payments/:id/refunds` | Recipient returns part or all of a settled simulated payment with `Idempotency-Key` |
 | GET `/payments/:id/events` | Ordered lifecycle for either participant |
-| GET `/payments/:id`, `/payments?limit=20&offset=0` | View your payments and their status |
 | GET `/wallets/:id/statement?limit=20&before=<paymentId>` | Posted debits and credits as exact decimal strings. Omit the cursor for the first page. |
-| GET `/reviews`, POST `/reviews/:jobId/verify` | [Authorized reviewers](docs/recovery.md#provider-review) inspect ambiguous charges and verify a test intent |
+| GET `/reviews`, POST `/reviews/:jobId/verify` | [Authorized reviewers](docs/recovery.md#provider-review) verify unresolved test charges and refunds |
+| GET `/payments/:id`, `/payments?limit=20&offset=0` | View your payments. Optional list filters are `direction` (sent, received, topup, refund) and `status` (posted, open, unsuccessful). Both default to all. |
+| POST `/payments/:id/refunds`, `/payments/:id/disputes` | Return funds as the recipient or open a case as the sender. Requires an idempotency key. |
+| GET `/admin/summary`, `/admin/cases`, `/admin/reconciliation` | Operator queues, consumer health and read-only ledger checks. |
+| POST `/admin/payments/:id/review`, `/admin/payments/:id/decision` | Record a review or resolve a dispute. Requires operator access and an idempotency key. |
+| GET `/wallets/me/cash-flow` | Daily incoming and outgoing USD totals for the signed-in user over the last 30 UTC dates. Days without movement are omitted. |
 | GET `/wallets/:id` | Posted and available balance for your own user or wallet ID |
 | POST `/wallets/:id/topup` | Simulated funding up to $100,000 (development and test only); requires `Idempotency-Key` |
 | POST `/webhooks/stripe` | Raw, signed Stripe test webhook |
@@ -154,6 +183,7 @@ Compose publishes every port on `127.0.0.1` only. The Nginx file in `infra/nginx
 - **Stripe test mode:** set `PAYMENT_PROVIDER=stripe-test`, a private `sk_test_` key and the webhook signing secret in your untracked `.env`. Forward test webhooks to `/api/v1/webhooks/stripe`. The adapter uses Stripe's test card. Never use this project for live funds.
 - **Simulator:** `simulated` works in development and test only. Each payment records its provider, and a worker refuses to switch providers for outstanding work.
 - **Fraud scoring:** without trained artifacts the engine uses demo rules and reports `degraded` health. `FALLBACK_THRESHOLD=0.55` (rules) and `FRAUD_THRESHOLD=0.85` (model) are independent and uncalibrated. Automatic IP blocking (`AUTO_BLOCK_IP`) is off by default because many customers can share an address.
+- **Hourly send limit:** `HOURLY_SEND_LIMIT=10000` blocks a payment that would take a sender's approved total above this USD amount within one hour. It applies from the second payment onward; a single payment is judged by scoring alone. The payment records `blockReason` as `hourly_limit` or `fraud_score`. Set `0` to disable.
 - **Training:** from `ai-engine/`, run `python -m src.model.train` on synthetic data, then rebuild the image. Artifacts are git-ignored. Load only trusted joblib files. Synthetic scores say nothing about real-world precision or recall.
 
 ## Testing
@@ -166,7 +196,7 @@ Compose publishes every port on `127.0.0.1` only. The Nginx file in `infra/nginx
 | PostgreSQL integration | `npm --prefix gateway run test:integration` | PostgreSQL |
 | End-to-end pipeline | `npm --prefix gateway run test:pipeline` | PostgreSQL, Redis 7, Python |
 
-The integration suite covers failure recovery, refund races, reviewer authorization, migration, contested funds and reconciliation. The pipeline test starts the Python worker, gateway HTTP app and ledger consumer against PostgreSQL and Redis. The Stripe call is stubbed. A second simulated run starts a publisher and two independent charge workers, then settles a refund. The tests use randomly named schemas and streams in a disposable database.
+The integration suite covers failure recovery, refund races, reviewer authorization, migration, contested funds and reconciliation. The pipeline test starts the Python worker, gateway HTTP app and ledger consumer against PostgreSQL and Redis. The Stripe call is stubbed. A second simulated run starts a publisher and two independent charge workers, settles a refund and verifies the hourly limit across concurrent transfers. The tests use randomly named schemas and streams in a disposable database.
 
 ```powershell
 npm.cmd ci --prefix gateway
@@ -186,6 +216,15 @@ npm.cmd --prefix gateway run test:pipeline
 Remove-Item Env:TEST_PROVIDER
 ```
 
+To run the provider flow against Stripe's real test API, put your own `sk_test_` key in the untracked `.env`, then:
+
+```powershell
+$env:REPORT = 'docs/verification/stripe-test-mode.md'
+node tests/stripe/test_mode.cjs
+```
+
+It covers a successful charge, a retried charge, a decline, partial and delayed refunds, and a Stripe event body. The report contains no keys or Stripe object IDs. Results have not been published yet.
+
 Python must be available as `python` or through the `PYTHON` environment variable. The optional `k6 run tests/load/payment_stress_test.js` script measures acceptance throughput on a local simulated stack; check settlement lag and run the reconciler after the queue drains.
 
 ## Verification
@@ -201,7 +240,7 @@ Measured locally on Windows with Docker Desktop, PostgreSQL 15 and Redis 7, usin
 | Spike | 1,500 payments accepted during 30 seconds at 50/s |
 | One-hour soak | 18,000 payments settled at 5/s. HTTP p95 was 17.19 ms and settlement p95 was 1.50 s |
 
-These runs show behavior at the tested rates, not maximum capacity. Stripe was stubbed, and 51 high-severity package findings remain in the fraud engine image. The [evidence archive](docs/verification/windows-evidence.zip) holds the raw receipts, including failed and excluded runs.
+These runs show behavior at the tested rates, not maximum capacity. Stripe was stubbed. The fraud engine image then had 51 high-severity package findings. It has since moved from Debian to Wolfi: on 2026-12-29 Trivy 0.77.0 reported no findings for any of the three service images. CI now fails on fixable high or critical findings. Trivy reads package metadata, so it does not inspect native libraries bundled inside Python wheels. The [evidence archive](docs/verification/windows-evidence.zip) holds the raw receipts, including failed and excluded runs.
 
 ## Project layout
 
@@ -217,11 +256,11 @@ docs/             Payment integrity review and upgrade notes
 
 ## Upgrading an existing database
 
-Existing v2 databases require [migration 003](scripts/migrations/003_recovery.sql) before deploying these services. Read the [upgrade procedure](docs/recovery.md#upgrade) first. For older installations, start with the [v1 incident and migration notes](docs/payment-integrity.md#upgrading-an-existing-database).
+Stop all writers and apply [003_operations.sql](scripts/migrations/003_operations.sql) followed by [004_recovery.sql](scripts/migrations/004_recovery.sql) to an existing v2 database. Fresh Compose volumes run these automatically. Read the [upgrade steps](docs/recovery.md#upgrade) before switching versions. For older installations, read the [migration and incident notes](docs/payment-integrity.md#upgrading-an-existing-database) and [operations guide](docs/operations.md).
 
 ## Limitations
 
-This sandbox supports simulated USD refunds only. External refunds, disputes, partial captures, multiple currencies and separate database roles remain outside its scope. Services share PostgreSQL and administrative database access can bypass application controls. Never use live funds. The [verification measurements](#verification) apply to an earlier revision. This version needs fresh capacity and full-machine recovery tests.
+This sandbox uses test funds. Disputes are internal wallet cases. Issuer chargebacks, partial captures, multiple currencies, per-service database roles and external paging integrations are outside its scope. The [verification report](#verification) covers earlier throughput and recovery tests. The [integrity review](docs/payment-integrity.md#operating-limits-and-next-priorities) lists the next priorities.
 
 ## License
 

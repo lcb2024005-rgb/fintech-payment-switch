@@ -6,6 +6,7 @@ const { Router } = require('express');
 const { authenticate } = require('../middleware/auth');
 const { idempotency } = require('../middleware/idempotency');
 const paymentController = require('../controllers/paymentController');
+const cases = require('../controllers/caseController');
 
 const router = Router();
 
@@ -16,8 +17,9 @@ router.use(authenticate);
 // parameterized, so free-text descriptions such as "Invoice #42" are safe.
 router.post('/', idempotency, paymentController.createPayment);
 router.post('/:id/cancel', idempotency, paymentController.cancelPayment);
-router.post('/:id/refunds', idempotency, require('../controllers/refundController').createRefund);
 router.get('/:id/events', paymentController.getEvents);
+router.post('/:id/refunds', idempotency, cases.refund);
+router.post('/:id/disputes', idempotency, cases.dispute);
 
 // Get specific payment
 router.get('/:id', paymentController.getPayment);

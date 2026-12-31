@@ -7,8 +7,8 @@ const streams = {
   settlement: { name: process.env.LEDGER_STREAM_NAME || 'ledger:settlements', expected: 'completed' },
 };
 const lanes = {
-  streams: { filter: "event_type<>'charge'", size: 16 },
-  charges: { filter: "event_type='charge'", size: 4 },
+  streams: { filter: "event_type NOT IN ('charge','refund')", size: 16 },
+  charges: { filter: "event_type IN ('charge','refund')", size: 4 },
   all: { filter: 'TRUE', size: 16 },
 };
 const loops = new Map();
@@ -24,7 +24,9 @@ async function quarantine(row) {
        next_attempt_at=now(),processed_at=CASE WHEN p.status NOT IN ('approved','processing') THEN now() END
      FROM payment p WHERE e.id=$2 AND e.attempts=$3 AND e.status='pending' RETURNING e.status`,
     [row.payload.paymentId, row.id, row.attempts]);
-  if (job?.status === 'failed') logger.error('Charge needs review', { paymentId: row.payload.paymentId });
+  if (job?.status === 'failed') logger.error('Provider job needs review', {
+    paymentId: row.payload.paymentId, operation: row.event_type,
+  });
 }
 
 async function deliver(row) {
@@ -32,9 +34,9 @@ async function deliver(row) {
   let status = 'processed';
   let delay = 0;
   try {
-    if (row.event_type === 'charge') {
-      const { charge } = require('./charge');
-      if (await charge(paymentId, row.expired) === 'quarantine') return quarantine(row);
+    if (row.event_type === 'charge' || row.event_type === 'refund') {
+      const run = row.event_type === 'charge' ? require('./charge').charge : require('./refund').processRefund;
+      if (await run(paymentId, row.expired) === 'quarantine') return quarantine(row);
     } else {
       const stream = streams[row.event_type];
       if (!stream) throw Error('Unknown event type');

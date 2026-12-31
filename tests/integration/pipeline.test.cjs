@@ -19,7 +19,7 @@ Object.assign(process.env, {
   NODE_ENV:'test', PAYMENT_PROVIDER:process.env.TEST_PROVIDER || 'stripe-test', DATABASE_URL:TEST_DATABASE_URL, REDIS_URL:TEST_REDIS_URL,
   PGOPTIONS:'-c search_path='+schema+',public', LEDGER_BLOCK_MS:'250',
   FRAUD_STREAM_NAME:schema+':fraud', LEDGER_STREAM_NAME:schema+':ledger',
-  DLQ_STREAM_NAME:schema+':dlq', AUTO_BLOCK_IP:'false', FALLBACK_THRESHOLD:'0.55',
+  DLQ_STREAM_NAME:schema+':dlq', AUTO_BLOCK_IP:'false', HOURLY_SEND_LIMIT:'10000', FALLBACK_THRESHOLD:'0.55',
   JWT_SECRET:randomUUID(), STRIPE_SECRET_KEY:'sk_test_offline',
 });
 if (process.env.TEST_REDIS_EMULATOR === '1') {
@@ -61,6 +61,8 @@ test('HTTP → fraud worker → provider → ledger, with approved and blocked p
     assert.deepEqual(burst.map(res=>res.status).sort(), [200,200,429,429,429]);
     await pool.query('CREATE SCHEMA '+schema);
     await pool.query(fs.readFileSync(path.join(root,'scripts/init.sql'),'utf8'));
+    await pool.query(fs.readFileSync(path.join(root,'scripts/migrations/003_operations.sql'),'utf8'));
+    await pool.query(fs.readFileSync(path.join(root,'scripts/migrations/004_recovery.sql'),'utf8'));
     for (const id of [sender,recipient]) {
       await pool.query("INSERT INTO users(id,email,password_hash) VALUES($1,$2,'unused')",[id,id+'@example.test']);
       await pool.query('INSERT INTO wallets(user_id,balance) VALUES($1,$2)',[id,id===sender?11000:0]);
@@ -107,19 +109,56 @@ test('HTTP → fraud worker → provider → ledger, with approved and blocked p
     assert.deepEqual(charges,process.env.PAYMENT_PROVIDER === 'simulated' ? [] : [1001]);
     const balances = await pool.query('SELECT balance FROM wallets WHERE user_id IN ($1,$2) ORDER BY balance',[sender,recipient]);
     assert.deepEqual(balances.rows.map(w=>w.balance),['10.01','10989.99']);
-    if (simulated) {
-      const auth = gateway('jsonwebtoken').sign({id:recipient},process.env.JWT_SECRET);
-      const response = await request(app).post('/api/v1/payments/'+ids[0]+'/refunds')
-        .set('Authorization','Bearer '+auth).set('Idempotency-Key',randomUUID()).send({amount:'3.24'});
-      assert.equal(response.status,201,response.text);
-      for (let i=0;i<60;i++) {
-        await pump();
-        if ((await pool.query("SELECT 1 FROM ledger_entries WHERE type='refund' AND status='settled'")).rowCount) break;
-        await sleep(150);
-      }
-      const after = await pool.query('SELECT balance FROM wallets ORDER BY balance');
-      assert.deepEqual(after.rows.map(w=>w.balance),['6.77','10993.23']);
+    // Exercise a real compensating entry through the same dispatcher and consumer.
+    stripe.refunds.create = async params => ({
+      ...params, id:'re_pipeline', currency:'usd', status:'succeeded', livemode:false
+    });
+    const refund = await request(app).post('/api/v1/payments/'+ids[0]+'/refunds')
+      .set('Authorization','Bearer '+gateway('jsonwebtoken').sign({id:recipient},process.env.JWT_SECRET))
+      .set('Idempotency-Key',randomUUID()).send({amount:'10.01',reason:'Full return'});
+    assert.equal(refund.status,202,refund.text);
+    for (let i=0;i<60;i++) {
+      await pump();
+      const state = await pool.query('SELECT status FROM ledger_entries WHERE payment_id=$1',[refund.body.refund.id]);
+      if (state.rows[0].status==='settled') break;
+      await sleep(100);
     }
+    const returned = await pool.query('SELECT balance FROM wallets WHERE user_id IN ($1,$2) ORDER BY balance',[sender,recipient]);
+    assert.deepEqual(returned.rows.map(w=>w.balance),['0.00','11000.00']);
+    // Each part passes scoring alone. Together with the first $10.01 they exceed the
+    // hourly limit, so only one can be approved, in whichever order they are decided.
+    stripe.paymentIntents.create = async params =>
+      ({...params, amount_received:params.amount, id:'pi_'+params.metadata.internal_payment_id, status:'succeeded'});
+    const send = async amount => {
+      const r = await request(app).post('/api/v1/payments').set('Authorization','Bearer '+token)
+        .set('Idempotency-Key',randomUUID()).send({recipientId:recipient,amount});
+      assert.equal(r.status,201,r.text);
+      return r.body.payment.id;
+    };
+    const parts = await Promise.all([send('5100.10'),send('5100.20')]);
+    const settled = async (list, expected) => {
+      let rows;
+      for (let i=0;i<100;i++) {
+        await pump();
+        ({rows} = await pool.query('SELECT payment_id,status,metadata FROM ledger_entries WHERE payment_id=ANY($1)',[list]));
+        if (rows.map(r=>r.status).sort().join() === expected) return rows;
+        await sleep(100);
+      }
+      assert.fail('Unexpected states: '+rows.map(r=>r.status));
+    };
+    const outcome = await settled(parts,'blocked,settled');
+    const stopped = outcome.find(r=>r.status==='blocked');
+    assert.equal(stopped.metadata.blockReason,'hourly_limit');
+    const view = await request(app).get('/api/v1/payments/'+stopped.payment_id).set('Authorization','Bearer '+token);
+    assert.equal(view.body.payment.blockReason,'hourly_limit');
+    // A blocked part does not use up the allowance.
+    await settled([await send('20.00')],'settled');
+    const scored = await pool.query("SELECT metadata->>'blockReason' AS reason FROM ledger_entries WHERE payment_id=$1",[ids[1]]);
+    assert.equal(scored.rows[0].reason,'fraud_score');
+    // The fraud worker also emits a heartbeat when idle (5s blocking read).
+    for (let i=0;i<60 && !await redis.get(process.env.FRAUD_STREAM_NAME+':heartbeat');i++) await sleep(100);
+    const health = await gateway('./src/services/operations').snapshot();
+    assert.deepEqual(health.workers,{fraud:true,ledger:true});
     assert.deepEqual(await require('../../scripts/reconcile_ledger').reconcile(pool),[]);
   } finally {
     await Promise.all(dispatchers.map(async d => {
@@ -132,7 +171,8 @@ test('HTTP → fraud worker → provider → ledger, with approved and blocked p
     await consumer.stop();
     await loop;
     await settlement.close();
-    await redis.del(process.env.FRAUD_STREAM_NAME,process.env.LEDGER_STREAM_NAME,process.env.DLQ_STREAM_NAME);
+    await redis.del(process.env.FRAUD_STREAM_NAME,process.env.LEDGER_STREAM_NAME,process.env.DLQ_STREAM_NAME,
+      process.env.FRAUD_STREAM_NAME+':heartbeat',process.env.LEDGER_STREAM_NAME+':heartbeat');
     redis.disconnect();
     await pool.query('DROP SCHEMA IF EXISTS '+schema+' CASCADE');
     await pool.end();

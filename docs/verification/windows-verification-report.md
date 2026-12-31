@@ -4,7 +4,7 @@
 
 Across 13 qualifying k6 runs, **36,718 valid receipts matched 36,718 unique settlements**. The other 178 attempts returned no HTTP response or a server error during deliberate outages. None produced a payment row. No unexplained postings, wallet discrepancies or new dead letters were found in these runs.
 
-The one-hour soak passed. **Security remains open.** The fraud image still has 51 high-severity package findings covering 15 advisory IDs. The scanner listed no fixed versions for these rows.
+The one-hour soak passed. **Security remains open.** The fraud image still has 51 high-severity package findings covering 15 advisory IDs. The scanner listed no fixed versions for these rows. **Update, 2026-12-29:** the image has since moved to a Wolfi base, and a Trivy 0.77.0 scan reported no findings. The rest of this report describes the earlier image.
 
 ## What was actually tested
 

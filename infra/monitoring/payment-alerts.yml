@@ -1,34 +1,40 @@
 groups:
-  - name: payment-recovery
+  - name: payment-switch
     rules:
-      - alert: PaymentReviewRequired
-        expr: payment_review_queue_size > 0
+      - alert: PaymentWorkerDown
+        expr: payment_worker_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'No {{ $labels.worker }} consumer heartbeat'
+          description: Check Redis and worker logs. Restore processing before investigating delayed settlements.
+      - alert: PaymentStalled
+        expr: payment_stalled_total_current > 0
         for: 1m
         labels:
           severity: warning
         annotations:
-          summary: "A charge needs verified provider evidence"
-          description: "Inspect the reviewer queue. Keep funds reserved until the provider confirms a final outcome."
-      - alert: PaymentDispatchOverdue
+          summary: Payments or refunds outstanding for over 15 minutes
+          description: Inspect the stalled queue and provider evidence before retrying.
+      - alert: PaymentDispatchDelayed
         expr: payment_outbox_oldest_due_seconds > 60
         for: 2m
         labels:
-          severity: critical
-        annotations:
-          summary: "Outbox jobs are due but have not been claimed"
-          description: "Check the stream publisher and charge worker health, database connectivity and pool limits."
-      - alert: StalledWalletReservation
-        expr: payment_oldest_reservation_seconds > 900
-        for: 1m
-        labels:
           severity: warning
         annotations:
-          summary: "A wallet reservation is more than 15 minutes old"
-          description: "Run reconciliation and inspect the payment timeline and the corresponding consumer group."
-      - alert: PaymentMetricsUnavailable
-        expr: up{job="gateway"} == 0
-        for: 2m
+          summary: Outbox dispatch is delayed
+      - alert: PaymentDeliveryFailed
+        expr: payment_quarantined_jobs > 0 or payment_dead_letters > 0
+        for: 1m
         labels:
           severity: critical
         annotations:
-          summary: "The gateway cannot serve payment metrics"
+          summary: Inspect quarantined jobs and dead-letter streams
+      - alert: PaymentMonitoringUnavailable
+        expr: up{job=~"gateway|ai-engine"} == 0 or payment_redis_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Payment telemetry or Redis is unavailable
