@@ -28,6 +28,8 @@ The [instrumented run](https://github.com/lcb2024005-rgb/fintech-payment-switch/
 
 The long delay occurred before the approval event. These measurements cannot separate queueing from the time spent in an individual query or model call. Percentiles from different stages cannot be added.
 
+Later [cluster drills](../cluster.md#reproduce-the-failure-drill) also break down creation to publication, time in the Redis queue, lookup, scoring and decision commit. These are per-stage means from worker metrics. The original PostgreSQL percentiles remain in the summary for comparison. The worker timer starts from the ledger creation timestamp, which can precede the first recorded event, and ends after the decision commits.
+
 In a [follow-up experiment](https://github.com/lcb2024005-rgb/fintech-payment-switch/actions/runs/53089665044/job/164398041390) with three concurrent deliveries per fraud consumer, all 8,192 payments settled. The p95 values were 42.15 s before approval, 338 ms from approval to completion and 10.13 s from completion to settlement. Total p95 was 45.80 s and acceptance averaged 140.02/s. This failed to demonstrate an improvement. Fresh runners can have different CPU and storage performance, so the change alone cannot explain the difference. The default remains one delivery at a time. Use the configuration option to repeat the experiment on a fixed cluster.
 
 ## Recovery evidence

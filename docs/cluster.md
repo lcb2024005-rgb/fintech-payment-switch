@@ -74,6 +74,8 @@ Only the wallet assets, health, authentication, wallets and payments routes are 
 
 ## Reproduce the failure drill
 
+After all transfers settle and before the promotion check, the drill reads the [five fraud stage histograms](operations.md#fraud-decision-latency) on both fresh fraud pods. The JSON artifact includes `fraudTiming` with sample counts and arithmetic means in milliseconds. Each mean divides the combined sums by the combined count, so a less busy pod has proportionally less weight. An unavailable wall-clock mean is `null`. The drill rejects incomplete decision counts, including loss of measurements after a worker restart. This check assumes an isolated run with no other transfers. No raw scrapes are published.
+
 The [workflow](../.github/workflows/cluster.yml) builds all three images on a hosted runner and imports them into three k3d nodes. It creates and discards its own cluster. The [drill](../tests/integration/cluster-drill.sh) refuses to run outside GitHub Actions, the dedicated namespace and the expected k3d context. Never run the destructive drill against a shared database.
 
 Check the workflow log for the number of synchronous candidates, peak ready gateway count, replacement of a stream publisher, distinct primary names, unchanged receipt digest and the post-promotion write. The downloadable JSON contains aggregate timings and a digest. When a drill fails, use the pod events and migration logs in the diagnostics step to distinguish startup failures from payment failures.

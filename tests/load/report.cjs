@@ -18,6 +18,18 @@ for (const [label,stats] of [
   ['Approved to completed',stagesMs.provider],['Completed to settled',stagesMs.ledger],
   ['Pending to settled',settlementMs],
 ]) console.log(`| ${label} | ${stats.p50} | ${stats.p95} | ${stats.p99} |`);
+if (result.fraudTiming) {
+  const timings = result.fraudTiming;
+  console.log();
+  console.log('| Fraud interval | Decisions timed | Mean (ms) |');
+  console.log('| --- | ---: | ---: |');
+  for (const [label,stat] of [
+    ['Created to Redis publication',timings.publication],['Redis publication to handling',timings.queue],
+    ['Database lookup',timings.lookup],['Scoring',timings.scoring],['Decision and commit',timings.commit],
+  ]) console.log(`| ${label} | ${stat.samples} | ${stat.meanMs ?? 'Unavailable'} |`);
+  console.log();
+  console.log(`Wall clocks estimate the first two intervals. Excluded ${timings.skipped} decisions with missing or unordered timestamps.`);
+}
 console.log();
 console.log(`Peak ready gateways reached ${Number(peak)}. A stream publisher was replaced. `+
   `After the burst, a different PostgreSQL primary was observed after ${Number(seconds)} s. `+

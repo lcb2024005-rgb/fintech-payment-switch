@@ -9,12 +9,14 @@ import asyncio
 import logging
 import os
 import socket
+from time import perf_counter, time_ns
 from typing import Optional
 from uuid import UUID
 
 import redis.asyncio as aioredis
 
 from .config import settings
+from .delivery_metrics import observe_decision
 from .services.db import close_pool as close_db_pool
 from .services.db import init_pool as init_db_pool
 from .services.db import pending_payment, update_transaction_status
@@ -182,13 +184,24 @@ class FraudStreamWorker:
         try:
             payment_id = str(UUID(fields["payment_id"]))
             stage = "payment_lookup_failed"
+            started_ms = time_ns() // 1_000_000
+            started = perf_counter()
             transaction = await pending_payment(payment_id)
             if transaction is not None:
+                loaded = perf_counter()
                 stage = "scoring_failed"
                 result = await score_transaction(transaction)
                 status = "blocked" if result.is_fraudulent else "approved"
+                scored = perf_counter()
                 stage = "decision_failed"
                 decision = await update_transaction_status(payment_id, status, result.score)
+                if decision in ("approved", "blocked"):
+                    # A competing delivery returns None. Only time the committed transition.
+                    try:
+                        observe_decision(message_id, transaction.timestamp, started_ms,
+                                         loaded - started, scored - loaded, perf_counter() - scored)
+                    except Exception:
+                        logger.warning("Could not record fraud decision timing")
                 # Reaching a spending limit is not evidence against the address.
                 if settings.auto_block_ip and decision == "blocked" and result.is_fraudulent and transaction.ip != "unknown":
                     block_ip = transaction.ip

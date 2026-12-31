@@ -35,6 +35,17 @@ while kill -0 "$load_pid" 2>/dev/null; do
   sleep 5
 done
 wait "$load_pid"
+# Collect after drain and before the post-promotion transfer. Leave raw metrics off the artifact.
+pods=$(k get pods -l app=ai-engine -o name)
+snapshots=()
+for pod in $pods; do
+  file="$RUNNER_TEMP/${pod#pod/}.prom"
+  k exec "$pod" -- python3.11 -c 'from urllib.request import urlopen
+print(urlopen("http://127.0.0.1:8000/metrics", timeout=5).read().decode())' > "$file"
+  snapshots+=("$file")
+done
+[[ ${#snapshots[@]} -eq 2 ]]
+node tests/load/fraud.cjs "$RUNNER_TEMP/results.json" "${snapshots[@]}"
 cat "$RUNNER_TEMP/results.json"
 k get hpa
 echo "Peak ready gateways: $peak"

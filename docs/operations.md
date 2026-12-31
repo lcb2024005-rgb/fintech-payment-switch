@@ -106,6 +106,26 @@ Compose keeps port 3010 inside the container network. Prometheus refreshes DNS r
 
 Scaling down removes a target from discovery. The rules cannot detect a missing replica count while a healthy replica remains. A ready poll loop also cannot prove a provider accepted a payment. Check dispatch lag and reconciliation separately.
 
+## Fraud decision latency
+
+The fraud worker exposes `ai_fraud_stage_seconds` on its internal Prometheus endpoint. Each delivery that commits an approval or a block contributes one observation per measured stage. A stale or duplicate delivery contributes none. The HTTP preview has a separate `ai_scoring_duration_seconds` histogram. Only the five fixed stage names are labels.
+
+| Stage | Interval | When it grows |
+| --- | --- | --- |
+| `publication` | Ledger entry creation to the Redis stream ID timestamp | Check the acceptance transaction, outbox retries and publisher availability. |
+| `queue` | Redis publication to the start of handling that message | Check stream backlog, claimed deliveries, consumer health and messages ahead in a batch. |
+| `lookup` | Reading the canonical pending transaction | Check connection pool waits and database latency. |
+| `scoring` | Evaluating the rules or model | Check CPU contention and model latency. |
+| `commit` | Persisting the decision and any charge job | Check sender wallet locks, the rolling hourly limit query and synchronous replication. |
+
+For a rolling p95 by stage across workers, use the following PromQL expression. Histogram quantiles are estimates. Compare the distributions separately.
+
+```promql
+histogram_quantile(0.95, sum by (le, stage) (rate(ai_fraud_stage_seconds_bucket[5m])))
+```
+
+The first two stages compare PostgreSQL, Redis and worker wall clocks at millisecond resolution. Missing or reversed timestamps increment `ai_fraud_timing_skipped_total` and exclude both intervals. Positive clock skew can still bias them. Republication moves the boundary to the stream ID that led to the decision. The final three stages use a monotonic clock and remain measurable during clock skew. Broker acknowledgement happens afterward. During a total stall no decisions finish, so also check queue depth and [dispatcher readiness](#dispatcher-readiness).
+
 ## Fraud delivery recovery
 
 After 60 seconds idle, a fraud delivery can move to a new consumer. Each running worker needs a distinct consumer name. The default combines hostname and process ID. A Redis script checks the current owner in the pending list before counting a failure, acknowledging success or sending a message to `fraud:dlq`. A late reply from the original worker cannot remove a replacement's delivery. PostgreSQL separately guards the payment decision by updating only pending payments.
