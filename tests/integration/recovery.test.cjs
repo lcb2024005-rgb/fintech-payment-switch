@@ -2,6 +2,7 @@
 const { test, beforeEach, afterEach, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
+const { spawn } = require('node:child_process');
 const { Worker } = require('node:worker_threads');
 const { once } = require('node:events');
 const { createRequire } = require('node:module');
@@ -63,6 +64,8 @@ beforeEach(async () => {
   await pool.query("INSERT INTO ledger_entries(payment_id,recipient_id,amount,type,status) VALUES(gen_random_uuid(),$1,100,'topup','completed')",[alice]);
   stripe.paymentIntents.create = async () => { throw Error('unexpected create'); };
   stripe.paymentIntents.retrieve = async () => { throw Error('unexpected lookup'); };
+  stripe.refunds.create = async () => { throw Error('unexpected refund create'); };
+  stripe.refunds.retrieve = async () => { throw Error('unexpected refund lookup'); };
 });
 afterEach(async () => { await pool.query('DROP SCHEMA ' + schema + ' CASCADE'); });
 after(async () => { await ledger.close(); await pool.end(); });
@@ -511,6 +514,69 @@ test('the database accepts fraud block reasons without permitting other metadata
   assert.equal((await get(alice,'/payments/'+id)).body.payment.blockReason,'hourly_limit');
   assert.equal(await available(),100);
 });
+
+test('fresh workers recover a charge and a refund after process death at provider commit',
+  {timeout:60000}, async () => {
+    // An independent client commits the offline provider receipt before the worker exits.
+    await pool.query(`CREATE TABLE test_provider_receipts (
+      provider_key text PRIMARY KEY, request jsonb NOT NULL, reference text UNIQUE NOT NULL,
+      calls integer NOT NULL DEFAULT 1
+    )`);
+    async function runWorker(mode) {
+      const worker = spawn(process.execPath, [path.join(__dirname,'provider-worker.cjs'),mode], {
+        env: {...process.env, DISPATCH_LANE:'charges', WORKER_PROBE_PORT:'', DB_POOL_SIZE:'2'},
+        stdio:'inherit', windowsHide:true, timeout:12000, killSignal:'SIGKILL',
+      });
+      const [code,signal] = await once(worker,'exit');
+      assert.equal(signal,null,'Worker exceeded the test deadline');
+      assert.equal(code,mode === 'crash' ? 73 : 0);
+    }
+    async function recover({id, type, amount, funds, held}) {
+      const key = (type === 'charge' ? 'payment:' : 'refund:') + id;
+      const job = await one(`SELECT id FROM outbox_events WHERE event_type=$1 AND payload->>'paymentId'=$2`,type,id);
+      await runWorker('crash');
+      const remote = await one('SELECT * FROM test_provider_receipts WHERE provider_key=$1',key);
+      assert.ok(remote,'The provider must record the original idempotency key before the crash');
+      assert.equal(remote.calls,1);
+      assert.equal(remote.request.amount,amount);
+      const local = () => one(`SELECT status,coalesce(provider_refund_id,stripe_payment_intent_id) AS reference
+        FROM ledger_entries WHERE payment_id=$1`,id);
+      assert.deepEqual(await local(),{status:'approved',reference:null});
+      assert.equal(await funds(),held);
+      assert.deepEqual(await one(`SELECT status,attempts,next_attempt_at>now() AS leased
+        FROM outbox_events WHERE id=$1`,job.id),{status:'pending',attempts:1,leased:true});
+      assert.equal(await processBatch('charges'),0,'A live lease must exclude another worker');
+
+      // Only advance the claimed job's lease. Keep its original creation time and provider key.
+      await pool.query('UPDATE outbox_events SET next_attempt_at=now() WHERE id=$1',[job.id]);
+      await runWorker('recover');
+      assert.deepEqual(await local(),{status:'completed',reference:remote.reference});
+      assert.deepEqual(await one('SELECT status,attempts FROM outbox_events WHERE id=$1',job.id),
+        {status:'processed',attempts:2});
+      assert.deepEqual(await one('SELECT * FROM test_provider_receipts WHERE provider_key=$1',key),
+        {...remote,calls:2});
+      assert.equal(await funds(),held);
+      await processBatch('streams');
+      assert.equal(messages.filter(m=>m[3]===id).length,1);
+      const outcomes = await Promise.all([ledger.settle({payment_id:id}),ledger.settle({payment_id:id})]);
+      assert.deepEqual(outcomes,[true,true]);
+      assert.equal(await state(id),'settled');
+      assert.equal((await one('SELECT count(*) FROM settlements WHERE payment_id=$1',id)).count,'1');
+      return remote;
+    }
+    const original = await create();
+    await approve(original);
+    const charge = await recover({id:original,type:'charge',amount:1234,funds:available,held:87.66});
+    assert.equal(await bobFunds(),12.34);
+    const response = await post(bob,'/payments/'+original+'/refunds',{amount:'2.34',reason:'Partial return'});
+    assert.equal(response.status,202,response.text);
+    const refund = await recover({id:response.body.refund.id,type:'refund',amount:234,funds:bobFunds,held:10});
+    assert.equal(refund.request.payment_intent,charge.reference);
+    assert.equal((await one('SELECT count(*) FROM test_provider_receipts')).count,'2');
+    assert.equal(await available(),90);
+    assert.equal(await bobFunds(),10);
+    assert.deepEqual(await require('../../scripts/reconcile_ledger').reconcile(pool),[]);
+  });
 
 test('a late response after lease takeover closes quarantine exactly once', async () => {
   const id = await create();

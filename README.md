@@ -28,7 +28,7 @@ The Node.js gateway reserves funds, the Python fraud engine scores a payment, an
 | Floating-point money errors | Strict decimal parsing into integer cents at the API boundary; `NUMERIC` in PostgreSQL. |
 | Silent ledger drift or missing work after a restore | A read-only **reconciler** rebuilds balances and checks that every open transfer has its next durable job. The [restore drill](docs/recovery.md#postgresql-restore-drill) recovers a confirmed refund after losing its queue message. |
 | A signed webhook arrives before the charge response | A durable inbox deduplicates events and matches the independently bound intent ID and amount. |
-| A worker disappears after calling the provider | Workers poll known references even after the create window closes. Unknown outcomes go to an audited review queue. |
+| A worker disappears after calling the provider | After the lease expires, a [replacement worker](docs/recovery.md#provider-worker-crash-drill) retries with the original key within the create window. Workers poll known references and send expired unknown outcomes to audited review. |
 | A slow provider blocks delivery | Separate, horizontally scalable publishers and charge workers claim disjoint sets of jobs with `SKIP LOCKED`. |
 | Multiple refunds arrive at once | The recipient can refund a settled transfer in parts. Row locks enforce the original amount and available funds. Each part has its own settlement. |
 

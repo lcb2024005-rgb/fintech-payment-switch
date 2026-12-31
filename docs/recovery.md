@@ -176,6 +176,24 @@ After [installing the test dependencies](../README.md#testing), set `TEST_DATABA
 
 The exercise uses a simulated provider, a supplied fraud approval and an in-memory stream substitute. It tests a logical restore on the same server. A real recovery also needs independent backup storage, a tested server rebuild and reconciliation of activity after the snapshot.
 
+## Provider worker crash drill
+
+An approved payment can have a successful provider receipt even when the gateway has no provider ID. Keep the funds reserved. A three-minute lease prevents another worker from claiming the same job immediately. After expiry, a replacement can retry the original request with its original key within the 23-hour create window. Once that window closes, workers quarantine unknown outcomes for review and keep polling known references.
+
+With `TEST_DATABASE_URL` pointing to disposable PostgreSQL and the [test dependencies](../README.md#testing) installed, run this from the repository root.
+
+```powershell
+node --test --test-name-pattern="fresh workers recover" tests/integration/recovery.test.cjs
+```
+
+The drill starts a charge worker in a child process. An offline provider stores the request and receipt through an independent connection in the test schema. The worker exits immediately after that commit, before it receives the result or releases its lease. The test checks that the money stays reserved and that another dispatcher cannot claim the job early. It advances only the lease deadline, then starts a fresh process to retry the job. The provider checks both the idempotency key and the request fields.
+
+The test repeats the crash on a $2.34 refund of a $12.34 charge. Four provider calls must produce two receipts. Each movement must post exactly once despite duplicate settlement deliveries. The payer finishes with $90, the recipient with $10, and reconciliation must return no findings.
+
+Five consecutive local runs on PostgreSQL 18.6 recovered all ten interrupted operations. As a negative control, changing the key on retry made the test fail when the simulated provider returned a second charge reference.
+
+The fixture supplies fraud approval, substitutes stream transport, and uses the same PostgreSQL server for the provider simulation. It tests process death and recovery across connections. It does not contact Stripe or measure the elapsed lease interval.
+
 ## Redis stream loss drill
 
 Deleting a stream also destroys its pending list and consumer groups. A new consumer cannot claim a vanished entry. The publisher keeps the PostgreSQL job pending after a successful Redis write and schedules a check five minutes later. If a payment is still pending fraud review or awaiting settlement, the publisher sends its ID again. Once the payment has moved past that stage, the publisher closes the job.
