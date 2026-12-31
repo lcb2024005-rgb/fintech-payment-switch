@@ -181,6 +181,7 @@ jobs:
         run: pytest tests/ -v --tb=short
         env:
           REDIS_URL: redis://localhost:6379
+          TEST_REDIS_URL: redis://localhost:6379
 
       - name: Exercise the payment pipeline with Redis 7
         env:

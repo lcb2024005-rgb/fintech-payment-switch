@@ -22,6 +22,33 @@ from .services.scorer import score_transaction
 
 logger = logging.getLogger(__name__)
 
+# One Redis operation fences consumers that lost their delivery to XAUTOCLAIM.
+# Return -1 for a stale delivery, 0 for success, or the number of failed attempts.
+FINALIZE_DELIVERY = """
+local source, dlq, retry = KEYS[1], KEYS[2], KEYS[3]
+local group, consumer, id = ARGV[1], ARGV[2], ARGV[3]
+local failure, payment, limit = ARGV[4], ARGV[5], tonumber(ARGV[6])
+local pending = redis.call('XPENDING', source, group, id, id, 1)
+if not pending[1] or pending[1][2] ~= consumer then return -1 end
+
+local count = 0
+if failure ~= '' then
+    count = tonumber(redis.call('GET', retry) or '0') + 1
+    if count <= limit then
+        redis.call('SET', retry, count, 'EX', 3600)
+        return count
+    end
+    -- Redis scripts do not roll back errors. Write the DLQ before removing anything.
+    redis.call('XADD', dlq, '*', 'original_message_id', id, 'payment_id', payment,
+               'error', failure, 'retry_count', tostring(count))
+end
+
+redis.call('XACK', source, group, id)
+redis.call('XDEL', source, id)
+redis.call('DEL', retry)
+return count
+"""
+
 
 class FraudStreamWorker:
     """
@@ -130,69 +157,47 @@ class FraudStreamWorker:
                 await asyncio.sleep(1)
 
     async def _process_message(self, message_id: str, fields: dict):
-        """Process a single transaction message from the stream."""
+        """Score using the database snapshot. Broker failures are separate from scoring."""
+        payment_id = ""
+        block_ip = None
+        stage = "invalid_payment_id"
         try:
             payment_id = str(UUID(fields["payment_id"]))
+            stage = "payment_lookup_failed"
             transaction = await pending_payment(payment_id)
             if transaction is not None:
+                stage = "scoring_failed"
                 result = await score_transaction(transaction)
                 status = "blocked" if result.is_fraudulent else "approved"
+                stage = "decision_failed"
                 decision = await update_transaction_status(payment_id, status, result.score)
                 # Reaching a spending limit is not evidence against the address.
                 if settings.auto_block_ip and decision == "blocked" and result.is_fraudulent and transaction.ip != "unknown":
-                    await self.redis.set(f"block:ip:{transaction.ip}", "1", ex=settings.block_ttl)
-            await self.redis.xack(self.stream_name, self.group_name, message_id)
-            await self.redis.xdel(self.stream_name, message_id)
+                    block_ip = transaction.ip
+        except Exception:
+            # Exception text can contain payment data or database connection details.
+            failure = stage
+        else:
+            failure = ""
 
-            # Clear any retry counter on success
-            await self.redis.delete(f"retry:{self.stream_name}:{message_id}")
+        if block_ip:
+            try:
+                await self.redis.set(f"block:ip:{block_ip}", "1", ex=settings.block_ttl)
+            except aioredis.RedisError:
+                logger.warning("Optional IP block failed for message %s", message_id)
 
-        except Exception as e:
-            # ── Dead-Letter Queue: retry tracking ─────────────────────────
-            retry_key = f"retry:{self.stream_name}:{message_id}"
-            retry_count = await self.redis.incr(retry_key)
-            await self.redis.expire(retry_key, 3600)  # 1 hour TTL
-
-            if retry_count > settings.max_retries:
-                # Poison message — push to DLQ with payload + error trace
-
-                dlq_payload = {
-                    "original_message_id": message_id,
-                    "error": str(e),
-
-                    "retry_count": str(retry_count),
-                    "payment_id": str(fields.get("payment_id", "")),
-                }
-
-                try:
-                    await self.redis.xadd(settings.dlq_stream_name, dlq_payload)
-                    logger.error(
-                        "Message %s moved to DLQ after %d failures: %s",
-                        message_id,
-                        retry_count,
-                        str(e),
-                    )
-                except Exception as dlq_err:
-                    logger.error(
-                        "Failed to push message %s to DLQ: %s",
-                        message_id,
-                        str(dlq_err),
-                    )
-                    return
-
-                # ACK the poison message from the primary stream
-                await self.redis.xack(self.stream_name, self.group_name, message_id)
-                await self.redis.xdel(self.stream_name, message_id)
-                await self.redis.delete(retry_key)
-            else:
-                logger.warning(
-                    "Message %s processing failed (attempt %d/%d): %s",
-                    message_id,
-                    retry_count,
-                    settings.max_retries,
-                    str(e),
-                )
-                # Don't ACK — message remains in PEL for retry
+        # Losing the reply here must never count as a new fraud processing failure.
+        count = await self.redis.eval(
+            FINALIZE_DELIVERY, 3,
+            self.stream_name, settings.dlq_stream_name, f"retry:{self.stream_name}:{message_id}",
+            self.group_name, self.consumer_name, message_id, failure, payment_id, settings.max_retries,
+        )
+        if count == -1:
+            logger.debug("Message %s no longer belongs to this consumer", message_id)
+        elif count > settings.max_retries:
+            logger.error("Message %s moved to DLQ after %d failures: %s", message_id, count, failure)
+        elif count:
+            logger.warning("Message %s failed (attempt %d/%d): %s", message_id, count, settings.max_retries, failure)
 
     async def stop(self):
         """Stop the consumer loop and close connections."""

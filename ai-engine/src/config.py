@@ -36,7 +36,7 @@ class Settings(BaseSettings):
     fraud_consumer_group: str = "fraud-detection-group"
     ledger_stream_name: str = "ledger:settlements"
     dlq_stream_name: str = "fraud:dlq"
-    max_retries: int = 3
+    max_retries: int = Field(default=3, ge=0)
     consumer_name: Optional[str] = None  # Auto-generated from hostname
 
     # Logging

@@ -20,7 +20,7 @@ The Node.js gateway reserves funds, the Python fraud engine scores a payment, an
 | Client retries a POST after a timeout | [Overlapping retries](docs/recovery.md#retrying-a-write-after-a-timeout) on one gateway share a transaction. PostgreSQL commits the user and operation key, reservation and response together. Other replicas replay the stored response. A changed payload returns `409`. |
 | Database write succeeds but the queue publish fails | **Transactional outbox.** Events are written to `outbox_events` in the same transaction as the payment, then a dispatcher leases and publishes them. |
 | Funds spent twice while a payment is under review | **Reservations.** Available balance subtracts every open payment. Funds move only at settlement. |
-| A worker crashes mid-message | **At-least-once consumers** on Redis Streams consumer groups. `XAUTOCLAIM` recovers idle messages; poison messages go to a dead-letter stream. |
+| A worker crashes mid-message | Redis consumer groups recover idle messages with `XAUTOCLAIM`. Only the current consumer can [acknowledge a fraud delivery or move it to the dead-letter stream](docs/operations.md#fraud-delivery-recovery). |
 | The same settlement is delivered twice, or concurrently | The ledger locks the payment row, re-reads every financial field from PostgreSQL and inserts one `settlements` row per payment (unique constraint). Stream contents are treated as untrusted hints. |
 | A large transfer is split to stay under the fraud threshold | **Hourly send limit.** The fraud worker locks the sender's wallet and totals approved payments before approving another. Parallel workers cannot each approve a part. |
 | Two opposing transfers deadlock | Wallets are always locked in `user_id` order. |
@@ -192,7 +192,7 @@ Compose publishes every port on `127.0.0.1` only. The Nginx file in `infra/nginx
 | --- | --- | --- |
 | Gateway unit tests (Jest) | `npm --prefix gateway test` | nothing |
 | Ledger unit tests (`node:test`) | `npm --prefix ledger-service test` | nothing |
-| Fraud engine tests (pytest) | `python -m pytest ai-engine/tests -q` | nothing |
+| Fraud engine tests (pytest) | `python -m pytest ai-engine/tests -q` | Set `TEST_REDIS_URL` for the Redis 7 delivery tests. Other tests run offline. |
 | PostgreSQL integration | `npm --prefix gateway run test:integration` | PostgreSQL |
 | [PostgreSQL restore drill](docs/recovery.md#postgresql-restore-drill) | `npm --prefix gateway run test:restore` | Disposable local PostgreSQL, matching `pg_dump` and `pg_restore` |
 | [Wallet statement query plans](docs/recovery.md#wallet-statement-pagination) | `node tests/load/statement_plan.cjs` | Disposable PostgreSQL via `TEST_DATABASE_URL` |
@@ -208,9 +208,9 @@ npm.cmd --prefix gateway run lint
 npm.cmd --prefix ledger-service run lint
 npm.cmd --prefix gateway test
 npm.cmd --prefix ledger-service test
-python -m pytest ai-engine/tests -q
 $env:TEST_DATABASE_URL = 'postgresql://gateway_user:gateway_secret_password@127.0.0.1:5432/payments_db'
 $env:TEST_REDIS_URL = 'redis://127.0.0.1:6379'
+python -m pytest ai-engine/tests -q
 npm.cmd --prefix gateway run test:integration
 npm.cmd --prefix gateway run test:restore
 npm.cmd --prefix gateway run test:pipeline

@@ -93,6 +93,25 @@ To repeat the workload, use a fresh disposable schema through migration 004 with
 
 </details>
 
+## Fraud delivery recovery
+
+After 60 seconds idle, a fraud delivery can move to a new consumer. Each running worker needs a distinct consumer name. The default combines hostname and process ID. A Redis script checks the current owner in the pending list before counting a failure, acknowledging success or sending a message to `fraud:dlq`. A late reply from the original worker cannot remove a replacement's delivery. PostgreSQL separately guards the payment decision by updating only pending payments.
+
+By default, three retries are allowed. The fourth processing failure moves that stream entry to the dead-letter queue. Retry counters expire after an hour without a recorded retry. If the dead-letter write fails, the entry stays pending with its previous counter. A lost acknowledgment reply does not count as a scoring failure. The script runs on the single Redis server used by this project and requires the source, counter and dead-letter keys on the same server.
+
+When `payment_dead_letters` rises, check the fraud and settlement queues separately. Inspect `XRANGE fraud:dlq - + COUNT 10` and `XPENDING fraud:transactions fraud-detection-group` using the configured stream and group names. Fraud entries include the source message ID, failure count, a canonical payment UUID when available and one reason code.
+
+| Reason | Where to look |
+| --- | --- |
+| `invalid_payment_id` | Check the publisher for missing or malformed IDs. The rejected value is omitted. |
+| `payment_lookup_failed` | Check database availability and the stored payment inputs. |
+| `scoring_failed` | Check model loading and scoring dependencies. |
+| `decision_failed` | Check the payment timeline and the database transaction that records the decision. |
+
+Recover the dependency and check the durable fraud job before intervening. The publisher checks a pending payment again five minutes after publication and may create a new stream ID with a fresh retry budget. Multiple dead letters can therefore describe one payment. Never replay a dead-letter record as a payment instruction.
+
+Run `python -m pytest ai-engine/tests/test_fraud_delivery.py -q` with `TEST_REDIS_URL` set to disposable Redis 7 to exercise ownership changes, a broken dead-letter destination and repeated delivery.
+
 ## Settlement recovery after Redis interruptions
 
 The ledger checks for pending messages idle for at least 60 seconds before reading new ones. A replacement worker can claim a delivery left by a crashed consumer. It checks the PostgreSQL payment row under lock before moving funds. A duplicate for an already settled payment is acknowledged without posting again.
