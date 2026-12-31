@@ -14,12 +14,14 @@ function idempotency(req, res, next) {
 
 // The unique insert waits for a concurrent owner to commit or roll back. The
 // response and all money-related writes commit together, including on retries.
-async function transact(req, res, next, operation, work) {
+async function transact(req, res, next, operation, work, resourceId) {
   let client;
   try {
     const raw = req.idempotencyKey;
     const key = 'v2:' + digest([req.user.id, operation, raw]);
-    const hash = digest(Object.entries(req.body).sort(([a], [b]) => a.localeCompare(b)));
+    const fields = Object.entries(req.body || {}).sort(([a], [b]) => a.localeCompare(b));
+    // Preserve existing digests. Resource-specific writes must include the URL target.
+    const hash = digest(resourceId ? [resourceId, fields] : fields);
     client = await getClient();
     await client.query('BEGIN');
     const claim = await client.query(

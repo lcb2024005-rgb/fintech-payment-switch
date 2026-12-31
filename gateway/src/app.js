@@ -4,6 +4,7 @@
 // Configures middleware stack and mounts all route handlers.
 // =============================================================================
 
+require('./config').validateHttp();
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
@@ -63,6 +64,7 @@ app.use((req, res, next) => {
 app.use('/api/v1/auth', ipBlocker);
 app.use('/api/v1/payments', ipBlocker);
 app.use('/api/v1/wallets', ipBlocker);
+app.use('/api/v1/reviews', ipBlocker);
 
 // 5. HTTP request logging
 app.use(morgan('combined', {
@@ -102,6 +104,7 @@ app.use('/api/v1/payments', paymentRoutes);
 
 // Wallet routes (auth + idempotency)
 app.use('/api/v1/wallets', walletRoutes);
+app.use('/api/v1/reviews', require('./routes/reviews'));
 
 // =============================================================================
 // 404 Handler

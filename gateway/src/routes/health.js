@@ -38,6 +38,28 @@ const overdue = new client.Gauge({
 });
 register.registerMetric(overdue);
 
+register.registerMetric(new client.Gauge({
+  name: 'payment_review_queue_size',
+  help: 'Quarantined provider jobs awaiting reconciliation',
+  async collect() {
+    const { rows: [row] } = await query(
+      "SELECT count(*) AS total FROM outbox_events WHERE status='failed' AND event_type='charge'");
+    this.set(Number(row.total));
+  },
+}));
+
+register.registerMetric(new client.Gauge({
+  name: 'payment_oldest_reservation_seconds',
+  help: 'Age of the oldest open wallet reservation',
+  async collect() {
+    const { rows: [row] } = await query(
+      `SELECT COALESCE(EXTRACT(epoch FROM NOW()-MIN(created_at)),0) AS age
+       FROM ledger_entries WHERE type IN ('payment','refund') AND metadata->>'flow'='v2'
+         AND status IN ('pending','approved','processing','completed')`);
+    this.set(Number(row.age));
+  },
+}));
+
 // ── Health Check ─────────────────────────────────────────────────────────────
 router.get('/health', async (req, res) => {
   const [postgresOk, redisOk] = await Promise.all([

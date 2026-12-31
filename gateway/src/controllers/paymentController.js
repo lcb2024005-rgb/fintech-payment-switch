@@ -73,6 +73,7 @@ const getPayment = async (req, res, next) => {
     res.json({
       payment: {
         id: entry.payment_id,
+        originalPaymentId: entry.original_payment_id || undefined,
         senderId: entry.sender_id,
         recipientId: entry.recipient_id,
         amount: parseFloat(entry.amount),
@@ -118,6 +119,7 @@ const listPayments = async (req, res, next) => {
 
     const payments = result.rows.map((entry) => ({
       id: entry.payment_id,
+      originalPaymentId: entry.original_payment_id || undefined,
       senderId: entry.sender_id,
       recipientId: entry.recipient_id,
       amount: parseFloat(entry.amount),
@@ -142,4 +144,39 @@ const listPayments = async (req, res, next) => {
   }
 };
 
-module.exports = { createPayment, getPayment, listPayments };
+function cancelPayment(req, res, next) {
+  const id = req.params.id.toLowerCase();
+  if (!validId(id)) return res.status(400).json({ error: 'Invalid payment ID' });
+  return transact(req, res, next, 'cancel', async client => {
+    const { rows: [payment] } = await client.query(
+      `SELECT status FROM ledger_entries WHERE payment_id=$1 AND sender_id=$2
+        AND type='payment' AND metadata->>'flow'='v2' FOR UPDATE`, [id, req.user.id]);
+    if (!payment) return { status: 404, body: { error: 'Payment not found' } };
+    if (payment.status !== 'pending') {
+      return { status: 409, body: { error: 'Only pending payments can be canceled' } };
+    }
+    // The fraud worker updates only pending rows. Whichever writer wins the
+    // lock determines whether a charge job can ever be created.
+    await client.query("UPDATE ledger_entries SET status='canceled' WHERE payment_id=$1", [id]);
+    return { status: 200, body: { payment: { id, status: 'canceled' } } };
+  }, id);
+}
+
+async function getEvents(req, res, next) {
+  const { id } = req.params;
+  if (!validId(id)) return res.status(400).json({ error: 'Invalid payment ID' });
+  try {
+    const { rows } = await query(
+      `SELECT CASE WHEN e.status='completed' THEN 'settling' ELSE e.status END AS status,
+              e.recorded_at AS "recordedAt", e.snapshot
+       FROM payment_events e JOIN ledger_entries p USING(payment_id)
+       WHERE e.payment_id=$1 AND $2 IN (p.sender_id,p.recipient_id)
+       ORDER BY e.sequence`, [id, req.user.id]);
+    if (!rows.length) return res.status(404).json({ error: 'Payment not found' });
+    return res.json({ events: rows });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+module.exports = { createPayment, getPayment, listPayments, cancelPayment, getEvents };

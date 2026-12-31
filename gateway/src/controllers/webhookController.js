@@ -1,5 +1,5 @@
 const { constructWebhookEvent } = require('../services/paymentService');
-const { recordIntent } = require('../services/charge');
+const { receiveCallback } = require('../services/charge');
 const { validId } = require('../utils/money');
 const config = require('../config');
 
@@ -17,11 +17,11 @@ async function handleStripe(req, res, next) {
   try {
     const intent = event.data.object;
     const id = intent.metadata?.internal_payment_id;
-    // A failed attempt can precede success. Only final outcomes from a matching,
-    // already-bound intent are accepted here. The charge job polls other states.
-    if (validId(id) && ((event.type === 'payment_intent.succeeded' && intent.status === 'succeeded') ||
+    // A signed event can arrive before the create reply. The inbox cannot
+    // authorize a transfer until a separate provider result binds the intent.
+    if (event.livemode === false && validId(id) && ((event.type === 'payment_intent.succeeded' && intent.status === 'succeeded') ||
         (event.type === 'payment_intent.canceled' && intent.status === 'canceled'))) {
-      await recordIntent(id, intent, true);
+      await receiveCallback(id, intent, event.id);
     }
     return res.json({ received: true });
   } catch (err) {

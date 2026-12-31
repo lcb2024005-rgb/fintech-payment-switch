@@ -9,7 +9,9 @@
 
 An event-driven payment backend built to answer one question: **what happens when a payment request, fraud decision, provider callback or settlement message arrives more than once?**
 
-Three services — a Node.js API gateway, a Python fraud engine and a Node.js ledger — pass work through PostgreSQL and Redis Streams. Every hand-off is safe to retry, and money moves exactly once. The API accepts USD transfers between local wallets. You can run the whole flow offline or against Stripe in test mode. Live keys are rejected.
+The Node.js gateway reserves funds, the Python fraud engine scores a payment, and a separate provider worker obtains a test charge. A stream publisher and a Node.js ledger complete the transfer. Redis delivers work at least once. PostgreSQL records the outcome and limits each transfer to one posting. Run USD wallet transfers offline or with Stripe test keys.
+
+**Try a failure scenario.** [Pause a worker, replay a request and trace the recovery](docs/recovery.md). The walkthrough also covers cancellation, partial refunds, reviewer access and Prometheus alerts.
 
 ## What it demonstrates
 
@@ -23,6 +25,10 @@ Three services — a Node.js API gateway, a Python fraud engine and a Node.js le
 | Two opposing transfers deadlock | Wallets are always locked in `user_id` order. |
 | Floating-point money errors | Strict decimal parsing into integer cents at the API boundary; `NUMERIC` in PostgreSQL. |
 | Silent ledger drift | A read-only **reconciler** rebuilds every balance from opening credits and settlements and flags mismatches. |
+| A signed webhook arrives before the charge response | A durable inbox deduplicates events and matches the independently bound intent ID and amount. |
+| A worker disappears after calling the provider | Workers poll known references even after the create window closes. Unknown outcomes go to an audited review queue. |
+| A slow provider blocks delivery | Separate, horizontally scalable publishers and charge workers claim disjoint sets of jobs with `SKIP LOCKED`. |
+| Multiple refunds arrive at once | The recipient can refund a simulated transfer in parts. Row locks enforce the original amount and available funds. Each part has its own settlement. |
 
 The [payment integrity review](docs/payment-integrity.md) records the original defects, the fixes and the evidence for each.
 
@@ -32,15 +38,19 @@ The [payment integrity review](docs/payment-integrity.md) records the original d
 flowchart LR
   A[Client] -->|POST /payments| B[API gateway]
   B --> C[(PostgreSQL<br/>reservation + outbox)]
-  C --> D[Outbox dispatcher]
+  C --> D[Stream publisher]
   D -->|fraud:transactions| E[Python fraud engine]
   E -->|blocked| F[Release reservation]
-  E -->|approved| G[Charge job]
+  E -->|approved| G[Charge worker]
   G --> H[Simulator or Stripe test]
   H -->|declined| F
   H -->|succeeded| I[Settlement outbox]
-  I -->|ledger:settlements| J[Ledger service]
+  I --> P[Stream publisher]
+  P -->|ledger:settlements| J[Ledger service]
   J --> K[One atomic debit and credit]
+  H -->|unknown after 23h| Q[Reviewer queue]
+  Q -->|read existing intent| H
+  B -->|simulated refund| I
 ```
 
 PostgreSQL is the source of truth for the payment, the fraud decision, the provider reference and the settlement. Redis carries only a payment ID. Consumers load the amount and accounts from the database, so a forged or replayed stream message cannot redirect funds. The ledger service is the only code that posts a transfer between wallets.
@@ -52,6 +62,7 @@ PostgreSQL is the source of truth for the payment, the fraud decision, the provi
 | `processing` | Provider intent still open | Reserved |
 | `settling` | Provider confirmed success | Reserved until posting |
 | `settled` | Both wallets and the settlement record committed | Posted once |
+| `canceled` | Sender canceled before fraud approval | Reservation released |
 | `blocked` or `failed` | Fraud rejection or confirmed provider failure | Reservation released |
 
 The initial `201` response acknowledges acceptance. Poll the payment resource to see the outcome. Top-ups are separate simulated funding operations and use `completed`.
@@ -119,7 +130,12 @@ All routes begin with `/api/v1`. Send the login token as `Authorization: Bearer 
 | POST `/auth/register`, `/auth/login` | Email and password authentication (rate-limited) |
 | POST `/auth/refresh` | Rotate a single-use refresh token |
 | POST `/payments` | Create a reservation; requires `Idempotency-Key` |
+| POST `/payments/:id/cancel` | Sender cancels a pending payment with `Idempotency-Key` |
+| POST `/payments/:id/refunds` | Recipient returns part or all of a settled simulated payment with `Idempotency-Key` |
+| GET `/payments/:id/events` | Ordered lifecycle for either participant |
 | GET `/payments/:id`, `/payments?limit=20&offset=0` | View your payments and their status |
+| GET `/wallets/:id/statement?limit=20&before=<paymentId>` | Posted debits and credits as exact decimal strings. Omit the cursor for the first page. |
+| GET `/reviews`, POST `/reviews/:jobId/verify` | [Authorized reviewers](docs/recovery.md#provider-review) inspect ambiguous charges and verify a test intent |
 | GET `/wallets/:id` | Posted and available balance for your own user or wallet ID |
 | POST `/wallets/:id/topup` | Simulated funding up to $100,000 (development and test only); requires `Idempotency-Key` |
 | POST `/webhooks/stripe` | Raw, signed Stripe test webhook |
@@ -129,7 +145,7 @@ All routes begin with `/api/v1`. Send the login token as `Authorization: Bearer 
 | Gateway | 3000 | `/health`, `/metrics` |
 | Ledger service | 3001 | `/health` |
 | Fraud engine | 8000 | `/health`, `/metrics`, `/score` (read-only preview), `/docs` (OpenAPI) |
-| Prometheus | 9090 | Scrapes gateway and fraud engine |
+| Prometheus | 9090 | Scrapes gateway and fraud engine and evaluates [payment alerts](infra/monitoring/payment-alerts.yml) |
 
 Compose publishes every port on `127.0.0.1` only. The Nginx file in `infra/nginx` is an optional example outside the default stack.
 
@@ -150,7 +166,7 @@ Compose publishes every port on `127.0.0.1` only. The Nginx file in `infra/nginx
 | PostgreSQL integration | `npm --prefix gateway run test:integration` | PostgreSQL |
 | End-to-end pipeline | `npm --prefix gateway run test:pipeline` | PostgreSQL, Redis 7, Python |
 
-The integration suite covers rollback, webhook signatures, contested funds, duplicate settlement, refresh-token races and reconciliation. The pipeline test starts the Python worker, the gateway HTTP app and the ledger consumer against real PostgreSQL and Redis, with the Stripe call stubbed. Both use randomly named schemas and streams, so they can share a disposable database.
+The integration suite covers failure recovery, refund races, reviewer authorization, migration, contested funds and reconciliation. The pipeline test starts the Python worker, gateway HTTP app and ledger consumer against PostgreSQL and Redis. The Stripe call is stubbed. A second simulated run starts a publisher and two independent charge workers, then settles a refund. The tests use randomly named schemas and streams in a disposable database.
 
 ```powershell
 npm.cmd ci --prefix gateway
@@ -165,6 +181,9 @@ $env:TEST_DATABASE_URL = 'postgresql://gateway_user:gateway_secret_password@127.
 $env:TEST_REDIS_URL = 'redis://127.0.0.1:6379'
 npm.cmd --prefix gateway run test:integration
 npm.cmd --prefix gateway run test:pipeline
+$env:TEST_PROVIDER = 'simulated'
+npm.cmd --prefix gateway run test:pipeline
+Remove-Item Env:TEST_PROVIDER
 ```
 
 Python must be available as `python` or through the `PYTHON` environment variable. The optional `k6 run tests/load/payment_stress_test.js` script measures acceptance throughput on a local simulated stack; check settlement lag and run the reconciler after the queue drains.
@@ -198,11 +217,11 @@ docs/             Payment integrity review and upgrade notes
 
 ## Upgrading an existing database
 
-Earlier versions could move balances before fraud review and again at settlement. Read the [migration and incident notes](docs/payment-integrity.md#upgrading-an-existing-database) before pointing the new services at an old database.
+Existing v2 databases require [migration 003](scripts/migrations/003_recovery.sql) before deploying these services. Read the [upgrade procedure](docs/recovery.md#upgrade) first. For older installations, start with the [v1 incident and migration notes](docs/payment-integrity.md#upgrading-an-existing-database).
 
 ## Limitations
 
-This is a sandbox for studying payment correctness, not a production system. Refunds, disputes, partial captures, multi-currency, operator review queues and per-service database roles are not implemented. Maximum throughput and recovery from a full machine failure have not been measured; see [Verification](#verification) for the rates and container failures that were tested. The [integrity review](docs/payment-integrity.md#operating-limits-and-next-priorities) lists the next priorities.
+This sandbox supports simulated USD refunds only. External refunds, disputes, partial captures, multiple currencies and separate database roles remain outside its scope. Services share PostgreSQL and administrative database access can bypass application controls. Never use live funds. The [verification measurements](#verification) apply to an earlier revision. This version needs fresh capacity and full-machine recovery tests.
 
 ## License
 

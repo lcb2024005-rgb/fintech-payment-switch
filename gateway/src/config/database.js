@@ -62,4 +62,19 @@ const healthCheck = async () => {
   }
 };
 
-module.exports = { pool, query, getClient, healthCheck };
+async function transaction(work) {
+  const client = await getClient();
+  try {
+    await client.query('BEGIN');
+    const result = await work(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+module.exports = { pool, query, getClient, healthCheck, transaction };

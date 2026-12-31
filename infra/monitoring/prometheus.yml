@@ -15,6 +15,9 @@ global:
     environment: "development"
 
 # ── Scrape Targets ────────────────────────────────────────────────────────────
+rule_files:
+  - /etc/prometheus/payment-alerts.yml
+
 scrape_configs:
   # Node.js API Gateway
   - job_name: "gateway"

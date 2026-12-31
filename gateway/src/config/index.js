@@ -50,8 +50,6 @@ const config = {
 };
 
 // ── Validation ─────────────────────────────────────────────────────────────
-const requiredInProduction = ['JWT_SECRET', 'STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET'];
-
 if (!['stripe-test', 'simulated'].includes(config.provider) ||
     (config.provider === 'simulated' && !['test', 'development'].includes(config.env))) {
   throw new Error('Select stripe-test or explicitly enable simulated payments in development/test');
@@ -59,14 +57,24 @@ if (!['stripe-test', 'simulated'].includes(config.provider) ||
 if (!config.stripe.secretKey.startsWith('sk_test_')) {
   throw new Error('Only Stripe test keys are supported by this simulator');
 }
-if (config.env === 'production') {
+function requireSecrets(keys) {
+  const missing = keys.filter(key => !process.env[key] || /placeholder|replace_with/i.test(process.env[key]));
+  if (missing.length) throw new Error(`Missing required environment variables for production: ${missing.join(', ')}`);
+}
+
+config.validateWorker = lane => {
+  if (config.env === 'production' && lane !== 'streams') requireSecrets(['STRIPE_SECRET_KEY']);
+};
+
+config.validateHttp = () => {
+  if (!['embedded','external'].includes(process.env.DISPATCH_MODE || 'embedded')) {
+    throw new Error('DISPATCH_MODE must be embedded or external');
+  }
+  if (config.env !== 'production') return;
   if (config.jwt.secret.length < 32 || /change-me|change-in-production/i.test(config.jwt.secret)) {
     throw new Error('Use a private, randomly generated JWT_SECRET of at least 32 characters');
   }
-  const missing = requiredInProduction.filter((key) => !process.env[key] || /placeholder|replace_with/i.test(process.env[key]));
-  if (missing.length > 0) {
-    throw new Error(`Missing required environment variables for production: ${missing.join(', ')}`);
-  }
-}
+  requireSecrets(['JWT_SECRET','STRIPE_SECRET_KEY','STRIPE_WEBHOOK_SECRET']);
+};
 
 module.exports = config;

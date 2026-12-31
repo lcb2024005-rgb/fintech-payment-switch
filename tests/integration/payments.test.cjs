@@ -27,7 +27,7 @@ stripe.paymentIntents.create = async (params, options) => {
 };
 const streams = [];
 const redis = { eval: async () => 1, get: async () => null, xadd: async (...args) => streams.push(args) };
-require.cache[gateway.resolve('./src/config/redis')] = { exports: { redis } };
+require.cache[gateway.resolve('./src/config/redis')] = { exports: { redis, healthCheck: async () => true } };
 const app = gateway('./src/app');
 const [alice, bob, carol] = [randomUUID(), randomUUID(), randomUUID()];
 const token = id => 'Bearer ' + jwt.sign({ id }, process.env.JWT_SECRET);
@@ -107,7 +107,7 @@ test('concurrent dispatch and forged settlement fields cannot double post or red
   assert.equal(records.rowCount,1);
   assert.equal(records.rows[0].fraud_score,'0.000');
   const { recordIntent } = gateway('./src/services/charge');
-  await recordIntent(id, {...charges[0].params, id:'pi_'+id, status:'canceled'},true);
+  await recordIntent(id, {...charges[0].params, id:'pi_'+id, status:'canceled',amount_received:0},true);
   assert.equal(await status(id),'settled');
 });
 
@@ -143,8 +143,8 @@ test('an in-flight intent needs a matching signed success webhook to settle', as
   await processBatch();
   assert.equal(await status(id),'processing');
   const send = (changes, signed=true) => {
-    const payload = JSON.stringify({ type:'payment_intent.succeeded', data:{object:{
-      ...intent, status:'succeeded',amount_received:intent.amount,...changes
+    const payload = JSON.stringify({ id:'evt_'+randomUUID(),livemode:false,type:'payment_intent.succeeded', data:{object:{
+      ...intent, livemode:false,status:'succeeded',amount_received:intent.amount,...changes
     }}});
     const header = stripe.webhooks.generateTestHeaderString({payload,secret:process.env.STRIPE_WEBHOOK_SECRET});
     return request(app).post('/api/v1/webhooks/stripe').type('json')
@@ -234,6 +234,7 @@ test('opposing transfers acquire wallets in the same order and conserve every ce
   const payments = await Promise.all(Array.from({length:32},(_,i)=>i%2?post(a,b,1.01):post(b,a,1.02)));
   assert.ok(payments.every(r=>r.status===201));
   const ids = payments.map(r=>r.body.payment.id);
+  await pool.query("UPDATE ledger_entries SET status='approved', fraud_score=0 WHERE payment_id=ANY($1::uuid[])",[ids]);
   await pool.query(`UPDATE ledger_entries SET status='completed', fraud_score=0,
     stripe_payment_intent_id='pi_'||payment_id WHERE payment_id=ANY($1::uuid[])`,[ids]);
   const results = await Promise.all(ids.concat(ids).map(payment_id=>ledger.settle({payment_id})));

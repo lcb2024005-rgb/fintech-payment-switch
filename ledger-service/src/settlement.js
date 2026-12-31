@@ -27,7 +27,7 @@ async function settle({ payment_id: id }) {
   try {
     await client.query('BEGIN');
     const { rows: [entry] } = await client.query(
-      `SELECT * FROM ledger_entries WHERE payment_id=$1 AND type='payment'
+      `SELECT * FROM ledger_entries WHERE payment_id=$1 AND type IN ('payment','refund')
        AND metadata->>'flow'='v2' FOR UPDATE`, [id]);
     if (!entry || entry.status !== 'completed') {
       // Unknown, legacy and out-of-order notifications cannot authorize a transfer.
@@ -37,8 +37,22 @@ async function settle({ payment_id: id }) {
       return true;
     }
     const { sender_id: sender, recipient_id: recipient, amount, currency, fraud_score: score } = entry;
-    if (!entry.stripe_payment_intent_id || score == null || !sender || !recipient ||
-        sender === recipient || currency !== 'USD') throw Error('Missing settlement evidence');
+    if (!sender || !recipient || sender === recipient || currency !== 'USD') {
+      throw Error('Invalid settlement accounts');
+    }
+    if (entry.type === 'refund') {
+      // Re-read the settled transfer. A refund can only move money back to
+      // its original sender and has no independent Stripe or fraud evidence.
+      const origin = await client.query(
+        `SELECT 1 FROM settlements s JOIN ledger_entries p USING(payment_id)
+         WHERE s.payment_id=$1 AND s.sender_id=$2 AND s.recipient_id=$3 AND s.currency='USD'
+           AND p.type='payment' AND p.status='settled' AND p.metadata->>'provider'='simulated'
+           AND s.amount >= (SELECT sum(amount) FROM ledger_entries WHERE original_payment_id=$1)`,
+        [entry.original_payment_id, recipient, sender]);
+      if (!origin.rowCount || entry.metadata.provider !== 'simulated') throw Error('Invalid refund evidence');
+    } else if (!entry.stripe_payment_intent_id || score == null) {
+      throw Error('Missing settlement evidence');
+    }
     const wallets = await client.query(
       `SELECT user_id FROM wallets WHERE user_id IN ($1,$2) AND currency=$3
        ORDER BY user_id FOR UPDATE`, [sender, recipient, currency]);

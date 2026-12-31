@@ -56,6 +56,8 @@ WHERE type = 'payment' AND metadata->>'flow' IS DISTINCT FROM 'v2' GROUP BY stat
 
 ## Operating limits and next priorities
 
+The priorities below describe the v2 baseline. [Migration 003 and the recovery guide](recovery.md) cover the subsequent review queue, signed callback inbox, worker separation, simulated refunds and monitoring changes. Apply 003 after 002 before running the current code.
+
 1. **Handle exceptions explicitly.** The gateway quarantines ambiguous charge jobs after 23 hours. Investigate the intent and payment ID with the provider before any retry or release. Pending transfers retain funds until resolved. The reconciler also flags transfers older than 15 minutes and failed jobs. Add an operator review queue with permission checks and an audit trail. Refunds, disputes, chargebacks, partial captures and customer authentication challenges need separate state transitions and compensating entries.
 2. **Prove recovery.** Run the CI pipeline on PostgreSQL 15 and Redis 7, then interrupt workers after a provider reply and before acknowledgment. Restore a backup and reconcile. Alert on failed jobs, dead letters, worker health, reservation age and `payment_outbox_oldest_due_seconds`. A rising queue can hide behind fast HTTP acceptance.
 3. **Measure scaling.** Use separate measurements for acceptance and time to settlement. Test one busy wallet and many independent wallets. PostgreSQL serializes contenders on a shared wallet. Increase workers against measured connection and provider budgets. A slow provider can delay a batch. Separate charge workers from Redis dispatch if that delay dominates. Archive completed outbox rows and define retention for replay keys before sustained traffic.

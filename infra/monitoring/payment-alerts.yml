@@ -1,0 +1,34 @@
+groups:
+  - name: payment-recovery
+    rules:
+      - alert: PaymentReviewRequired
+        expr: payment_review_queue_size > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A charge needs verified provider evidence"
+          description: "Inspect the reviewer queue. Keep funds reserved until the provider confirms a final outcome."
+      - alert: PaymentDispatchOverdue
+        expr: payment_outbox_oldest_due_seconds > 60
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Outbox jobs are due but have not been claimed"
+          description: "Check the stream publisher and charge worker health, database connectivity and pool limits."
+      - alert: StalledWalletReservation
+        expr: payment_oldest_reservation_seconds > 900
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A wallet reservation is more than 15 minutes old"
+          description: "Run reconciliation and inspect the payment timeline and the corresponding consumer group."
+      - alert: PaymentMetricsUnavailable
+        expr: up{job="gateway"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The gateway cannot serve payment metrics"

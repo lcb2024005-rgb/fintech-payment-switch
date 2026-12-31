@@ -8,7 +8,52 @@
 # =============================================================================
 
 
+x-dispatcher: &dispatcher
+  build: ./gateway
+  command: ["node", "src/worker.js"]
+  stop_grace_period: 2m
+  restart: unless-stopped
+  networks: [gateway-net]
+  healthcheck:
+    test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1:3010/health"]
+    interval: 15s
+    timeout: 5s
+    retries: 3
+    start_period: 15s
+
+x-dispatch-environment: &dispatch-environment
+  NODE_ENV: ${NODE_ENV:-development}
+  DATABASE_URL: ${DATABASE_URL:-postgresql://gateway_user:gateway_secret_password@postgres:5432/payments_db}
+  DB_POOL_SIZE: "6"
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  WORKER_PROBE_PORT: "3010"
+
 services:
+  stream-publisher:
+    <<: *dispatcher
+    environment:
+      <<: *dispatch-environment
+      DISPATCH_LANE: streams
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      FRAUD_STREAM_NAME: ${FRAUD_STREAM_NAME:-fraud:transactions}
+      LEDGER_STREAM_NAME: ${LEDGER_STREAM_NAME:-ledger:settlements}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  charge-worker:
+    <<: *dispatcher
+    environment:
+      <<: *dispatch-environment
+      DISPATCH_LANE: charges
+      PAYMENT_PROVIDER: ${PAYMENT_PROVIDER:-simulated}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-sk_test_placeholder}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   # ── Node.js API Gateway ──────────────────────────────────────────────────
   gateway:
     build:
@@ -20,6 +65,7 @@ services:
     environment:
       - NODE_ENV=${NODE_ENV:-development}
       - PORT=3000
+      - DISPATCH_MODE=external
       - DATABASE_URL=${DATABASE_URL:-postgresql://gateway_user:gateway_secret_password@postgres:5432/payments_db}
       - REDIS_URL=${REDIS_URL:-redis://redis:6379}
       - JWT_SECRET=${JWT_SECRET:-dev-jwt-secret-change-me}
@@ -164,6 +210,7 @@ services:
       - "127.0.0.1:9090:9090"
     volumes:
       - ./infra/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infra/monitoring/payment-alerts.yml:/etc/prometheus/payment-alerts.yml:ro
       - prometheus-data:/prometheus
     depends_on:
       - gateway

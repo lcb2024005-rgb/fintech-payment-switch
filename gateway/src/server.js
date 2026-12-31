@@ -21,7 +21,7 @@ const server = app.listen(PORT, () => {
   });
 
   // Start outbox event dispatcher (polls Postgres, publishes to Redis)
-  outboxDispatcher.start();
+  if (process.env.DISPATCH_MODE !== 'external') outboxDispatcher.start();
 });
 
 // ── Graceful Shutdown ────────────────────────────────────────────────────────

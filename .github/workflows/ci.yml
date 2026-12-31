@@ -172,7 +172,9 @@ jobs:
         env:
           TEST_DATABASE_URL: postgresql://gateway_user:gateway_secret_password@localhost:5432/payments_db
           TEST_REDIS_URL: redis://localhost:6379
-        run: npm --prefix gateway run test:pipeline
+        run: |
+          npm --prefix gateway run test:pipeline
+          TEST_PROVIDER=simulated npm --prefix gateway run test:pipeline
 
   # ── Build & Push Job ────────────────────────────────────────────────────
   build:

@@ -15,7 +15,7 @@ const decimal = n => Math.floor(n / 100) + '.' + String(n % 100).padStart(2, '0'
 // That statement sees reservations committed while waiting for the lock.
 const available = `w.balance - COALESCE((
   SELECT SUM(e.amount) FROM ledger_entries e
-  WHERE e.sender_id=w.user_id AND e.type='payment' AND e.metadata->>'flow'='v2'
+  WHERE e.sender_id=w.user_id AND e.type IN ('payment','refund') AND e.metadata->>'flow'='v2'
     AND e.status IN ('pending','approved','processing','completed')
 ),0)`;
 

@@ -14,6 +14,7 @@ router.use(authenticate);
 
 // Get wallet balance
 router.get('/:id', walletController.getBalance);
+router.get('/:id/statement', walletController.getStatement);
 
 // Top up wallet — requires idempotency key
 router.post('/:id/topup', idempotency, walletController.topUp);

@@ -1,0 +1,464 @@
+// Each test owns a fresh schema. Only Redis transport and the external Stripe API are substituted.
+const { test, beforeEach, afterEach, after } = require('node:test');
+const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
+const { createRequire } = require('node:module');
+const { readFileSync } = require('node:fs');
+const path = require('node:path');
+const gateway = createRequire(require.resolve('../../gateway/package.json'));
+if (!process.env.TEST_DATABASE_URL) throw Error('Set TEST_DATABASE_URL to a disposable database');
+const schema = 'recovery_' + randomUUID().replaceAll('-', '');
+Object.assign(process.env, {
+  DATABASE_URL: process.env.TEST_DATABASE_URL, PGOPTIONS: '-c search_path=' + schema + ',public',
+  NODE_ENV: 'test', PAYMENT_PROVIDER: 'stripe-test', JWT_SECRET: randomUUID(),
+  STRIPE_SECRET_KEY: 'sk_test_offline', STRIPE_WEBHOOK_SECRET: 'whsec_offline',
+});
+const messages = [];
+const redis = { eval: async () => 1, get: async () => null, xadd: async (...args) => messages.push(args) };
+require.cache[gateway.resolve('./src/config/redis')] = { exports: { redis, healthCheck: async () => true } };
+const { pool } = gateway('./src/config/database');
+const stripe = gateway('./src/config/stripe');
+const { processBatch } = gateway('./src/services/outboxDispatcher');
+const ledger = require('../../ledger-service/src/settlement');
+const app = gateway('./src/app');
+const request = gateway('supertest');
+const [alice, bob, reviewer, stranger] = Array.from({length:4}, () => randomUUID());
+const token = id => 'Bearer ' + gateway('jsonwebtoken').sign({id}, process.env.JWT_SECRET);
+const get = (user, url) => request(app).get('/api/v1' + url).set('Authorization', token(user));
+const post = (user, url, data = {}, key = randomUUID()) => request(app).post('/api/v1' + url)
+  .set('Authorization', token(user)).set('Idempotency-Key', key).send(data);
+const one = async (sql, ...args) => (await pool.query(sql, args)).rows[0];
+const state = async id => (await one('SELECT status FROM ledger_entries WHERE payment_id=$1', id)).status;
+const source = file => readFileSync(path.resolve(__dirname, '../../scripts', file), 'utf8').replaceAll('\r\n','\n');
+const available = async () => (await get(alice, '/wallets/' + alice)).body.wallet.availableBalance;
+async function create() {
+  const response = await post(alice, '/payments', {recipientId:bob, amount:'12.34'});
+  assert.equal(response.status, 201, response.text);
+  return response.body.payment.id;
+}
+async function approve(id) {
+  const row = await one(`WITH approved AS (
+    UPDATE ledger_entries SET status='approved',fraud_score=0.1 WHERE payment_id=$1 AND status='pending'
+    RETURNING payment_id
+  ) INSERT INTO outbox_events(event_type,payload)
+    SELECT 'charge', jsonb_build_object('paymentId', payment_id) FROM approved RETURNING id`, id);
+  return row?.id;
+}
+const expire = job => pool.query("UPDATE outbox_events SET created_at=now()-interval '26 hours', next_attempt_at=now() WHERE id=$1",[job]);
+const receipt = id => ({id:'pi_recovered', metadata:{internal_payment_id:id}, currency:'usd',
+  status:'succeeded', amount:1234, amount_received:1234, livemode:false});
+
+beforeEach(async () => {
+  messages.length = 0;
+  await pool.query('CREATE SCHEMA ' + schema);
+  await pool.query(source('init.sql'));
+  for (const id of [alice,bob,reviewer,stranger]) {
+    await pool.query("INSERT INTO users(id,email,password_hash) VALUES($1,$2,'unused')",[id,id+'@test.invalid']);
+    await pool.query("INSERT INTO wallets(user_id,balance) VALUES($1,$2)",[id,id===alice?100:0]);
+  }
+  await pool.query("INSERT INTO ledger_entries(payment_id,recipient_id,amount,type,status) VALUES(gen_random_uuid(),$1,100,'topup','completed')",[alice]);
+  stripe.paymentIntents.create = async () => { throw Error('unexpected create'); };
+  stripe.paymentIntents.retrieve = async () => { throw Error('unexpected lookup'); };
+});
+afterEach(async () => { await pool.query('DROP SCHEMA ' + schema + ' CASCADE'); });
+after(async () => { await ledger.close(); await pool.end(); });
+
+test('upgrading twice preserves the original lifecycle without inventing events', async () => {
+  const id = await create();
+  await approve(id);
+  const migration = source('migrations/003_recovery.sql');
+  assert.ok(source('init.sql').trimEnd().endsWith(migration.trimEnd()));
+  await pool.query(migration);
+  await pool.query(migration);
+  const response = await get(alice,'/payments/'+id+'/events');
+  assert.deepEqual(response.body.events.map(e=>e.status),['pending','approved']);
+});
+
+test('a legacy snapshot and a previously quarantined bound intent survive upgrade', async () => {
+  // Exercise the schema from before 003. A snapshot must not invent a past timeline.
+  const old = 'before_' + schema;
+  const db = await pool.connect();
+  try {
+    await db.query('CREATE SCHEMA ' + old);
+    await db.query('SET search_path TO ' + old + ',public');
+    const migration = source('migrations/003_recovery.sql');
+    const bootstrap = source('init.sql');
+    await db.query(bootstrap.slice(0,bootstrap.indexOf(migration.trimEnd())));
+    const id = randomUUID();
+    await db.query("INSERT INTO users(id,email,password_hash) VALUES ($1,'a','x'),($2,'b','x')",[alice,bob]);
+    await db.query(`INSERT INTO ledger_entries(payment_id,sender_id,recipient_id,type,amount,status,metadata,
+      fraud_score,stripe_payment_intent_id) VALUES ($1,$2,$3,'payment',12.34,'processing',
+      '{"provider":"stripe-test","flow":"v2"}',0,'pi_recovered')`,[id,alice,bob]);
+    await db.query("INSERT INTO outbox_events(event_type,payload,status) VALUES('charge',$1,'failed')",
+      [JSON.stringify({paymentId:id})]);
+    await db.query(migration);
+    await db.query(migration);
+    assert.deepEqual((await db.query('SELECT status,snapshot FROM payment_events')).rows,
+      [{status:'processing',snapshot:true}]);
+    assert.equal((await db.query('SELECT status FROM outbox_events')).rows[0].status,'pending');
+  } finally {
+    await db.query('ROLLBACK');
+    await db.query('SET search_path TO ' + schema + ',public');
+    await db.query('DROP SCHEMA IF EXISTS ' + old + ' CASCADE');
+    db.release();
+  }
+});
+
+function webhook(intent, eventId = 'evt_' + randomUUID()) {
+  const payload = JSON.stringify({id:eventId,type:'payment_intent.'+intent.status,
+    livemode:false,data:{object:intent}});
+  const header = stripe.webhooks.generateTestHeaderString({payload,secret:process.env.STRIPE_WEBHOOK_SECRET});
+  return request(app).post('/api/v1/webhooks/stripe').type('json').set('stripe-signature',header).send(payload);
+}
+
+test('early signed success waits for a matching binding and survives duplicate delivery', async () => {
+  const id = await create();
+  await approve(id);
+  const early = {...receipt(id), customer:'sensitive',client_secret:'never stored'};
+  const duplicates = await Promise.all(Array.from({length:6},()=>webhook(early,'evt_same')));
+  assert.ok(duplicates.every(r=>r.status===200));
+  assert.equal(await state(id),'approved');
+  stripe.paymentIntents.create = async () => ({...receipt(id),status:'processing',amount_received:0});
+  await processBatch();
+  assert.equal(await state(id),'completed');
+  const rows = (await pool.query('SELECT * FROM provider_callbacks')).rows;
+  assert.equal(rows.length,1);
+  assert.equal(JSON.stringify(rows).includes('never stored'),false);
+  assert.equal((await one("SELECT count(*) FROM outbox_events WHERE event_type='settlement'")).count,'1');
+});
+
+test('wrong early intents and conflicting provider amounts cannot release the reservation', async () => {
+  const id = await create();
+  await approve(id);
+  await webhook({...receipt(id),id:'pi_other'});
+  await webhook({...receipt(id),amount:100,amount_received:100});
+  stripe.paymentIntents.create = async () => ({...receipt(id),status:'processing',amount_received:0});
+  await processBatch();
+  await webhook({...receipt(id),status:'canceled',amount_received:100});
+  assert.equal(await state(id),'processing');
+  assert.equal(await available(),87.66);
+  await webhook(receipt(id));
+  assert.equal(await state(id),'completed');
+});
+
+test('revocation while a provider lookup is in flight prevents reviewer action', async () => {
+  const id = await create();
+  const job = await approve(id);
+  await expire(job);
+  await processBatch();
+  await pool.query('INSERT INTO payment_reviewers(user_id) VALUES ($1)',[reviewer]);
+  stripe.paymentIntents.retrieve = async () => {
+    await pool.query('DELETE FROM payment_reviewers WHERE user_id=$1',[reviewer]);
+    return receipt(id);
+  };
+  const result = await post(reviewer,'/reviews/'+job+'/verify',{intentId:'pi_recovered'});
+  assert.equal(result.status,404);
+  assert.equal(await state(id),'approved');
+  assert.equal(await available(),87.66);
+});
+
+test('a bound intent can still settle after 23 hours without creating another charge', async () => {
+  const id = await create();
+  const job = await approve(id);
+  stripe.paymentIntents.create = async () => ({...receipt(id),status:'processing'});
+  await processBatch();
+  assert.equal(await state(id),'processing');
+  await expire(job);
+  stripe.paymentIntents.create = async () => { throw Error('must never recreate'); };
+  stripe.paymentIntents.retrieve = async ref => ref === 'pi_recovered' ? receipt(id) : null;
+  await processBatch();
+  assert.equal(await state(id),'completed');
+  assert.equal((await one('SELECT status FROM outbox_events WHERE id=$1',job)).status,'processed');
+});
+
+test('a sender can win cancellation exactly once before fraud approval', async () => {
+  const id = await create();
+  const url = '/payments/' + id + '/cancel';
+  assert.equal(await available(),87.66);
+  assert.equal((await post(bob,url)).status,404);
+  const key = randomUUID();
+  const results = await Promise.all([post(alice,url,{},key), post(alice,url,{},key)]);
+  assert.deepEqual(results.map(r=>r.status),[200,200]);
+  assert.deepEqual(results[0].body, results[1].body);
+  assert.equal(await approve(id),undefined);
+  assert.equal(await state(id),'canceled');
+  assert.equal(await available(),100);
+  assert.equal((await get(stranger,'/payments/'+id+'/events')).status,404);
+  const history = await get(bob,'/payments/'+id+'/events');
+  assert.deepEqual(history.body.events.map(e=>e.status),['pending','canceled']);
+  assert.equal(history.text.includes('fraud_score'),false);
+  const second = await create();
+  assert.equal((await post(alice,'/payments/'+second+'/cancel',{},key)).status,409);
+  assert.equal(await state(second),'pending');
+});
+
+test('fraud approval and cancellation serialize on the payment row', async () => {
+  const id = await create();
+  const [job, response] = await Promise.all([approve(id),post(alice,'/payments/'+id+'/cancel')]);
+  assert.equal(response.status, job ? 409 : 200);
+  assert.equal(await state(id),job ? 'approved' : 'canceled');
+  assert.equal(await available(),job ? 87.66 : 100);
+});
+
+test('approval and settlement history survive retries and reject financial edits', async () => {
+  const id = await create();
+  await approve(id);
+  stripe.paymentIntents.create = async () => receipt(id);
+  await processBatch();
+  await Promise.all(Array.from({length:8},()=>ledger.settle({payment_id:id})));
+  const response = await get(alice,'/payments/'+id+'/events');
+  assert.equal(response.status,200);
+  assert.deepEqual(response.body.events.map(e=>e.status),['pending','approved','settling','settled']);
+  await assert.rejects(pool.query("UPDATE ledger_entries SET status='pending' WHERE payment_id=$1",[id]),{code:'23514'});
+  await assert.rejects(pool.query('UPDATE ledger_entries SET amount=123 WHERE payment_id=$1',[id]),{code:'23514'});
+  await assert.rejects(pool.query('DELETE FROM payment_events WHERE payment_id=$1',[id]),{code:'23514'});
+  await assert.rejects(pool.query('DELETE FROM settlements WHERE payment_id=$1',[id]),{code:'23514'});
+  assert.deepEqual(await require('../../scripts/reconcile_ledger').reconcile(pool),[]);
+});
+
+test('stream publishers and provider workers claim disjoint jobs', async () => {
+  const id = await create();
+  await approve(id);
+  const pending = await create();
+  stripe.paymentIntents.create = async () => receipt(id);
+  await processBatch('streams');
+  assert.equal(await state(id),'approved');
+  assert.deepEqual(messages.map(m=>m[3]),[pending]);
+  await Promise.all([processBatch('charges'),processBatch('charges')]);
+  assert.equal(await state(id),'completed');
+  assert.equal(messages.length,1);
+  await processBatch('streams');
+  assert.deepEqual(messages.map(m=>m[3]),[pending,id]);
+});
+
+test('a slow provider does not stall publishing and shutdown drains the provider reply', { timeout:10000 }, async () => {
+  const dispatcher = gateway('./src/services/outboxDispatcher');
+  const { setTimeout: wait } = require('node:timers/promises');
+  const id = await create();
+  await approve(id);
+  const started = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  stripe.paymentIntents.create = async () => { started.resolve(); return reply.promise; };
+  dispatcher.start();
+  try {
+    await started.promise;
+    const second = await create();
+    for (let i=0;i<50 && !messages.some(m=>m[3]===second);i++) await wait(60);
+    assert.ok(messages.some(m=>m[3]===second));
+    assert.equal(dispatcher.healthy(),true);
+    const drain = dispatcher.stop();
+    reply.resolve(receipt(id));
+    await drain;
+    assert.equal(await state(id),'completed');
+    assert.equal(dispatcher.healthy(),false);
+  } finally {
+    reply.resolve(receipt(id));
+    await dispatcher.stop();
+  }
+});
+
+test('an expired unknown charge requires a reviewer and exact provider evidence', async () => {
+  const id = await create();
+  const job = await approve(id);
+  await expire(job);
+  await processBatch();
+  const url = '/reviews/' + job + '/verify';
+  const body = {intentId:'pi_recovered'};
+  assert.equal((await get(stranger,'/reviews')).status,403);
+  assert.equal((await post(stranger,url,body)).status,403);
+  await pool.query('INSERT INTO payment_reviewers(user_id) VALUES ($1),($2)',[reviewer,alice]);
+  assert.equal((await post(alice,url,body)).status,404);
+  const queue = await get(reviewer,'/reviews');
+  assert.equal(queue.body.reviews[0].paymentId,id);
+  assert.match((await request(app).get('/metrics')).text,/payment_review_queue_size 1\b/);
+  for (const bad of [{amount:100,amount_received:100},{livemode:true},{metadata:{}},
+    {id:'pi_other'},{status:'processing'},{currency:'gbp'},{amount_received:1}]) {
+    stripe.paymentIntents.retrieve = async () => ({...receipt(id),...bad});
+    assert.equal((await post(reviewer,url,body)).status,409);
+  }
+  assert.equal(await available(),87.66);
+  assert.equal(await state(id),'approved');
+  stripe.paymentIntents.retrieve = async () => receipt(id);
+  const responses = await Promise.all(Array.from({length:6},()=>post(reviewer,url,body)));
+  assert.equal(responses.filter(r=>r.status===200).length,1);
+  assert.ok(responses.every(r=>[200,404,409].includes(r.status)));
+  assert.equal(await state(id),'completed');
+  assert.deepEqual((await get(reviewer,'/reviews')).body.reviews,[]);
+  assert.equal((await one("SELECT count(*) FROM outbox_events WHERE event_type='settlement'")).count,'1');
+  assert.equal((await one("SELECT count(*) FROM review_attempts WHERE outcome='completed' AND reviewer_id=$1",reviewer)).count,'1');
+  assert.equal((await one("SELECT count(*) FROM review_attempts WHERE outcome='mismatch'")).count,'7');
+  await ledger.settle({payment_id:id});
+  assert.deepEqual(await require('../../scripts/reconcile_ledger').reconcile(pool),[]);
+});
+
+test('a failed lookup preserves the hold, and a verified cancellation releases it', async () => {
+  const id = await create();
+  const job = await approve(id);
+  await expire(job);
+  await processBatch();
+  await pool.query('INSERT INTO payment_reviewers(user_id) VALUES ($1)',[reviewer]);
+  const verify = () => post(reviewer,'/reviews/'+job+'/verify',{intentId:'pi_recovered'});
+  assert.equal((await verify()).status,503);
+  assert.equal(await available(),87.66);
+  stripe.paymentIntents.retrieve = async () => ({...receipt(id),status:'canceled',amount_received:0});
+  assert.equal((await verify()).status,200);
+  assert.equal(await state(id),'failed');
+  assert.equal(await available(),100);
+  assert.equal((await one("SELECT count(*) FROM outbox_events WHERE event_type='settlement'")).count,'0');
+  assert.deepEqual(await require('../../scripts/reconcile_ledger').reconcile(pool),[]);
+});
+
+test('a late response after lease takeover closes quarantine exactly once', async () => {
+  const id = await create();
+  const job = await approve(id);
+  const started = Promise.withResolvers();
+  const delayed = Promise.withResolvers();
+  stripe.paymentIntents.create = async () => { started.resolve(); return delayed.promise; };
+  const oldWorker = processBatch('charges');
+  await started.promise;
+  await expire(job);
+  await processBatch('charges');
+  assert.equal((await one('SELECT status FROM outbox_events WHERE id=$1',job)).status,'failed');
+  delayed.resolve(receipt(id));
+  await oldWorker;
+  assert.equal((await one('SELECT status FROM outbox_events WHERE id=$1',job)).status,'processed');
+  assert.equal((await one("SELECT count(*) FROM outbox_events WHERE event_type='settlement'")).count,'1');
+});
+
+async function settleOriginal(t) {
+  const config = gateway('./src/config');
+  config.provider = 'simulated';
+  t.after(() => { config.provider = 'stripe-test'; });
+  const id = await create();
+  await approve(id);
+  await processBatch();
+  await ledger.settle({payment_id:id});
+  assert.equal(await state(id),'settled');
+  return id;
+}
+const refund = (user, id, amount, key) => post(user,'/payments/'+id+'/refunds',{amount},key);
+const bobFunds = async () => (await get(bob,'/wallets/'+bob)).body.wallet.availableBalance;
+
+test('partial refunds reserve the original recipient’s money and post only once', async t => {
+  const original = await settleOriginal(t);
+  assert.equal((await refund(alice,original,1)).status,404);
+  assert.equal((await refund(stranger,original,1)).status,404);
+  assert.equal((await refund(bob,original,'0.001')).status,400);
+  const key = randomUUID();
+  const responses = await Promise.all(Array.from({length:6},()=>refund(bob,original,'2.34',key)));
+  assert.deepEqual(responses.map(r=>r.status),Array(6).fill(201));
+  const id = responses[0].body.refund.id;
+  assert.ok(responses.every(r=>r.body.refund.id===id));
+  assert.equal((await refund(bob,original,2,key)).status,409);
+  assert.equal(await bobFunds(),10);
+  assert.equal(await available(),87.66);
+  assert.equal((await post(bob,'/payments',{recipientId:alice,amount:11})).status,422);
+  await processBatch('streams');
+  assert.ok(messages.some(m=>m[0]==='ledger:settlements' && m[3]===id));
+  await Promise.all(Array.from({length:10},()=>ledger.settle({payment_id:id,amount:'9999',recipient_id:stranger})));
+  assert.equal(await state(original),'settled');
+  assert.equal(await state(id),'settled');
+  assert.equal(await available(),90);
+  assert.equal(await bobFunds(),10);
+  assert.equal((await get(alice,'/payments/'+id)).body.payment.originalPaymentId,original);
+  assert.equal((await one('SELECT count(*) FROM settlements')).count,'2');
+  assert.deepEqual(await require('../../scripts/reconcile_ledger').reconcile(pool),[]);
+});
+
+test('independent refunds cannot overrun a payment even when the wallet has spare funds', async t => {
+  const original = await settleOriginal(t);
+  await post(bob,'/wallets/'+bob+'/topup',{amount:100});
+  const results = await Promise.all([refund(bob,original,8),refund(bob,original,8)]);
+  assert.deepEqual(results.map(r=>r.status).sort(),[201,422]);
+  const remainder = await refund(bob,original,'4.34');
+  assert.equal(remainder.status,201);
+  assert.equal((await refund(bob,original,'0.01')).status,422);
+  for (const r of [...results,remainder].filter(r=>r.status===201)) {
+    assert.equal(await ledger.settle({payment_id:r.body.refund.id}),true);
+  }
+  assert.equal(await bobFunds(),100);
+  assert.equal(await available(),100);
+  assert.deepEqual(await require('../../scripts/reconcile_ledger').reconcile(pool),[]);
+});
+
+test('simulated refunds cannot reverse a Stripe payment or spend a reservation', async t => {
+  const stripeId = await create();
+  await approve(stripeId);
+  stripe.paymentIntents.create = async () => receipt(stripeId);
+  await processBatch();
+  await ledger.settle({payment_id:stripeId});
+  assert.equal((await refund(bob,stripeId,1)).status,409);
+  const simId = await settleOriginal(t);
+  assert.equal((await refund(bob,stripeId,1)).status,409);
+  assert.equal((await post(bob,'/payments',{recipientId:alice,amount:24})).status,201);
+  assert.equal((await refund(bob,simId,1)).status,422);
+});
+
+test('wallet statement shows only committed postings, newest first with a stable cursor', async t => {
+  const original = await settleOriginal(t);
+  const url = '/wallets/'+alice+'/statement';
+  const first = await get(alice,url+'?limit=1');
+  assert.equal(first.status,200);
+  assert.equal(first.body.entries[0].paymentId,original);
+  assert.equal(first.body.entries[0].amount,'-12.34');
+  assert.equal((await get(stranger,url)).status,404);
+  assert.equal((await get(alice,url+'?before=bad')).status,400);
+  const r = await refund(bob,original,2);
+  assert.equal((await get(alice,url)).body.entries.length,2);
+  await ledger.settle({payment_id:r.body.refund.id});
+  const older = await get(alice,url+'?before='+first.body.next);
+  assert.deepEqual(older.body.entries.map(e=>e.amount),['100.00']);
+  const statement = await get(alice,url);
+  assert.deepEqual(statement.body.entries.map(e=>e.amount),['2.00','-12.34','100.00']);
+  assert.deepEqual((await pool.query(
+    'SELECT payment_id FROM account_postings GROUP BY payment_id HAVING count(*)<>2 OR sum(amount)<>0'
+  )).rows,[]);
+});
+
+test('lost provider replies and erased stream deliveries conserve cents across replicas', {timeout:30000}, async () => {
+  // 24 amounts from $0.50 to $0.73. Every third item declines, beginning at
+  // $0.50. The independently calculated successful total is $9.92.
+  const ids = await Promise.all(Array.from({length:24},async (_,i) => {
+    const key = randomUUID();
+    const submit = () => post(alice,'/payments',{recipientId:bob,amount:'0.'+(50+i)},key);
+    const [a,b] = await Promise.all([submit(),submit()]);
+    assert.equal(a.status,201,a.text);
+    assert.equal(a.body.payment.id,b.body.payment.id);
+    return a.body.payment.id;
+  }));
+  await Promise.all(ids.map(approve));
+  const provider = new Map();
+  stripe.paymentIntents.create = async (params,{idempotencyKey}) => {
+    if (!provider.has(idempotencyKey)) {
+      const declined = (params.amount-50)%3 === 0;
+      provider.set(idempotencyKey,{...params,id:'pi_'+randomUUID(),livemode:false,
+        status:declined?'requires_payment_method':'succeeded', amount_received:declined?0:params.amount});
+      throw Error('Connection dropped after provider committed');
+    }
+    return provider.get(idempotencyKey);
+  };
+  async function drain(lane) {
+    for (let i=0;i<10;i++) {
+      const batch = await Promise.all(Array.from({length:4},()=>processBatch(lane)));
+      if (!batch.some(Boolean)) return;
+    }
+    assert.fail('Queue did not drain');
+  }
+  await drain('charges');
+  assert.equal(await available(),85.24);
+  await pool.query("UPDATE outbox_events SET next_attempt_at=now() WHERE event_type='charge'");
+  await drain('charges');
+  assert.equal(provider.size,24);
+  await drain('streams');
+  assert.equal(messages.length,16);
+  messages.length = 0; // simulate Redis losing all publications before consumption
+  await pool.query("UPDATE outbox_events SET next_attempt_at=now() WHERE event_type='settlement'");
+  await drain('streams');
+  assert.equal(new Set(messages.map(m=>m[3])).size,16);
+  const posted = await Promise.all([...messages,...messages].map(m=>ledger.settle({payment_id:m[3]})));
+  assert.ok(posted.every(Boolean));
+  assert.equal((await one('SELECT count(*) FROM settlements')).count,'16');
+  assert.equal(await available(),90.08);
+  assert.equal(await bobFunds(),9.92);
+  assert.deepEqual(await require('../../scripts/reconcile_ledger').reconcile(pool),[]);
+});
