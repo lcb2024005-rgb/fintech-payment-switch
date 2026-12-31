@@ -17,7 +17,7 @@ const { TEST_DATABASE_URL, TEST_REDIS_URL } = process.env;
 if (!TEST_DATABASE_URL || !TEST_REDIS_URL) throw Error('Set TEST_DATABASE_URL and TEST_REDIS_URL');
 Object.assign(process.env, {
   NODE_ENV:'test', PAYMENT_PROVIDER:process.env.TEST_PROVIDER || 'stripe-test', DATABASE_URL:TEST_DATABASE_URL, REDIS_URL:TEST_REDIS_URL,
-  PGOPTIONS:'-c search_path='+schema+',public', LEDGER_BLOCK_MS:'250',
+  PGOPTIONS:'-c search_path='+schema+',public', LEDGER_BLOCK_MS:'250', DB_POOL_SIZE:'6',
   FRAUD_STREAM_NAME:schema+':fraud', FRAUD_CONSUMER_GROUP:'pipeline-fraud', LEDGER_STREAM_NAME:schema+':ledger',
   DLQ_STREAM_NAME:schema+':dlq', AUTO_BLOCK_IP:'false', HOURLY_SEND_LIMIT:'10000', FALLBACK_THRESHOLD:'0.55',
   JWT_SECRET:randomUUID(), STRIPE_SECRET_KEY:'sk_test_offline',
@@ -242,7 +242,19 @@ test('HTTP → fraud worker → provider → ledger, with approved and blocked p
     for (let i=0;i<60 && !await redis.get(process.env.FRAUD_STREAM_NAME+':heartbeat');i++) await sleep(100);
     const health = await gateway('./src/services/operations').snapshot();
     assert.deepEqual(health.workers,{fraud:true,ledger:true});
-    assert.deepEqual(await require('../../scripts/reconcile_ledger').reconcile(pool),[]);
+    const { reconcile } = require('../../scripts/reconcile_ledger');
+    assert.deepEqual(await reconcile(pool),[]);
+    if (simulated) {
+      await t.test('shared and independent wallets settle every funded request under contention', async t => {
+        const { measureContention } = require('../load/wallet_contention.cjs');
+        const sign = id => gateway('jsonwebtoken').sign({id},process.env.JWT_SECRET);
+        const results = await measureContention({app,pool,request,sign});
+        await pump();
+        assert.equal(worker.exitCode,null,'Fraud worker exited');
+        assert.deepEqual(await reconcile(pool),[]);
+        for (const result of results) t.diagnostic('wallet load '+JSON.stringify(result));
+      });
+    }
   } finally {
     await Promise.all(dispatchers.map(async d => {
       if (d.exitCode !== null || d.signalCode) return;

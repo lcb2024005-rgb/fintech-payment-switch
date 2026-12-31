@@ -230,7 +230,7 @@ node tests/stripe/test_mode.cjs
 
 It covers a successful charge, a retried charge, a decline, partial and delayed refunds, and a Stripe event body. The report contains no keys or Stripe object IDs. Results have not been published yet.
 
-Python must be available as `python` or through the `PYTHON` environment variable. The optional `k6 run tests/load/payment_stress_test.js` script measures acceptance throughput on a local simulated stack; check settlement lag and run the reconciler after the queue drains.
+Python must be available as `python` or through the `PYTHON` environment variable. The simulated pipeline includes a [wallet contention test](docs/verification/wallet-contention.md) that measures HTTP acceptance and settlement separately. Six clients share one balance in one scenario and use independent wallets in the other. The optional `k6 run tests/load/payment_stress_test.js` script measures acceptance throughput on a local simulated stack. Check settlement lag and run the reconciler after the queue drains.
 
 ## Verification
 

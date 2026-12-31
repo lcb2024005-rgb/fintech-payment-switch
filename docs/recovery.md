@@ -147,6 +147,8 @@ docker compose logs --tail=50 stream-publisher charge-worker ledger-service
 
 Each replica has six database connections in Compose. Streams claim up to 16 jobs per batch and charges claim four. Allow for all other pools before increasing replicas. Claims use `FOR UPDATE SKIP LOCKED`, three-minute leases and an attempt number to fence stale writes. A stream publication is checked again after five minutes if no durable transition occurred. Worker probes check recent polling and the publisher's Redis readiness. A graceful stop drains current work.
 
+The [wallet contention experiment](verification/wallet-contention.md) runs the same funded workload with one shared sender and six independent senders. It checks each posting, attempts to overspend every balance and runs reconciliation. Use the HTTP percentiles to investigate acceptance delays and the database event intervals to investigate time in the payment pipeline.
+
 Prometheus evaluates the [alert rules](../infra/monitoring/payment-alerts.yml) at `http://127.0.0.1:9090/alerts`. Configure an Alertmanager separately to route notifications.
 
 | Signal | First action |
