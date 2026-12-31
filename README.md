@@ -11,6 +11,10 @@ An event-driven payment backend built to answer one question: **what happens whe
 
 The Node.js gateway reserves funds, the Python fraud engine scores a payment, and a separate provider worker obtains a test charge. A stream publisher and a Node.js ledger complete the transfer. Redis delivers work at least once. PostgreSQL records the outcome and limits each transfer to one posting. Run USD wallet transfers offline or with Stripe test keys.
 
+**[Try the hosted wallet](https://wallet-sandbox.up.railway.app/)** · [Stripe test results](docs/verification/stripe-test-mode.md) · [Deploy on Kubernetes](docs/cluster.md) · [Load and failover results](docs/verification/cluster.md) · [Follow a trace](docs/tracing.md)
+
+Choose **Open test wallet**, then **Send money**. Select **Sam Rivera** and send $1.25 from the $100 test balance. The hosted sandbox uses real backend services and a simulated payment provider. Refreshing closes the session. Use fictional data only. [Hosting limits and verification](docs/hosted.md)
+
 **Try a failure scenario.** [Pause a worker, replay a request and trace the recovery](docs/recovery.md). The walkthrough also covers cancellation, partial refunds, reviewer access and Prometheus alerts.
 
 ## What it demonstrates
@@ -38,7 +42,7 @@ The [payment integrity review](docs/payment-integrity.md) records the original d
 
 ![Switch wallet dashboard showing sample balances, cash flow and transaction status](docs/wallet-preview.png)
 
-**[Open the live demo](https://lcb2024005-rgb.github.io/fintech-payment-switch/)**. It runs in your browser with sample data and has no gateway behind it.
+The [Railway sandbox](https://wallet-sandbox.up.railway.app/) processes guest payments through the gateway, fraud engine and ledger while trial resources last. The separate [GitHub Pages demo](https://lcb2024005-rgb.github.io/fintech-payment-switch/) runs entirely in your browser with sample data and includes an operator walkthrough.
 
 Or open [gateway/public/index.html](gateway/public/index.html) locally in a browser for a **demo wallet**. The sample data and transfers stay in that tab and reset on reload. This view works without Docker, Node or a network connection.
 
@@ -107,7 +111,7 @@ The initial `201` response acknowledges acceptance. Poll the payment resource to
 
 ## Quick start
 
-Requires Docker, Node.js 22 and PowerShell (commands translate directly to bash). Keep the sample credentials on your own machine.
+Requires Docker, Node.js 22.15 or later and PowerShell (commands translate directly to bash). Keep the sample credentials on your own machine.
 
 ```powershell
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
@@ -181,7 +185,7 @@ Compose publishes every port on `127.0.0.1` only. The Nginx file in `infra/nginx
 
 ## Configuration
 
-- **Stripe test mode:** set `PAYMENT_PROVIDER=stripe-test`, a private `sk_test_` key and the webhook signing secret in your untracked `.env`. Forward test webhooks to `/api/v1/webhooks/stripe`. The adapter uses Stripe's test card. Never use this project for live funds.
+- **Stripe test mode** uses `PAYMENT_PROVIDER=stripe-test`, a private sandbox secret (`sk_test_` or `rkcs_test_`) and the webhook signing secret in your untracked `.env`. Forward test webhooks to `/api/v1/webhooks/stripe`. The adapter uses Stripe's test card. Never use this project for live funds.
 - **Simulator:** `simulated` works in development and test only. Each payment records its provider, and a worker refuses to switch providers for outstanding work.
 - **Fraud scoring:** without trained artifacts the engine uses demo rules and reports `degraded` health. `FALLBACK_THRESHOLD=0.55` (rules) and `FRAUD_THRESHOLD=0.85` (model) are independent and uncalibrated. Automatic IP blocking (`AUTO_BLOCK_IP`) is off by default because many customers can share an address.
 - **Hourly send limit** — `HOURLY_SEND_LIMIT=10000` blocks a payment when it would push multiple transfers above $10,000 in a [rolling hour](docs/recovery.md#hourly-limits-for-delayed-payments). The worker checks payment creation times even when messages arrive out of order. A single payment is judged by scoring alone. The payment records `blockReason` as `hourly_limit` or `fraud_score`. Set the limit to `0` to disable it.
@@ -222,18 +226,30 @@ npm.cmd --prefix gateway run test:pipeline
 Remove-Item Env:TEST_PROVIDER
 ```
 
-To run the provider flow against Stripe's real test API, put your own `sk_test_` key in the untracked `.env`, then:
+### Stripe sandbox
+
+All seven checks [passed against Stripe's test API](docs/verification/stripe-test-mode.md). Use a disposable `TEST_DATABASE_URL` and set `STRIPE_SECRET_KEY` in the untracked `.env`. The test accepts a standard `sk_test_` secret or a temporary `rkcs_test_` key from a [claimable sandbox](https://docs.stripe.com/cli/sandbox). Keep credentials and claim links private.
 
 ```powershell
-$env:REPORT = 'docs/verification/stripe-test-mode.md'
+# Optional. Forward a real test event to the loopback gateway during the lost reply test.
+$env:STRIPE_CLI = (Get-Command stripe).Source
+$env:REPORT = Join-Path $env:TEMP 'stripe-test-mode.md'
 node tests/stripe/test_mode.cjs
 ```
 
-It covers a successful charge, a retried charge, a decline, partial and delayed refunds, and a Stripe event body. The report contains no keys or Stripe object IDs. Results have not been published yet.
+The check covers a successful charge, a lost response and retry, a decline, partial and delayed refunds, event replay and ledger reconciliation. The replay uses a fetched event with a local signature. When `STRIPE_CLI` is set, the test also requires a forwarded callback to reach the inbox before the retry. The script supplies fraud approval and Redis delivery. Allow several minutes for the asynchronous refund. A report is written only after success.
+
+After the [manual verification workflow](.github/workflows/stripe-sandbox.yml) lands on `main`, configure `STRIPE_TEST_SECRET_KEY` as an environment secret for `stripe-sandbox`. Run **Stripe sandbox verification** from `main`. Only the successful summary is published. Keep test keys out of the hosted guest wallet.
+
+### Simulated pipeline
 
 Python must be available as `python` or through the `PYTHON` environment variable. The simulated pipeline includes a [wallet contention test](docs/verification/wallet-contention.md) that measures HTTP acceptance and settlement separately. Six clients share one balance in one scenario and use independent wallets in the other. The optional `k6 run tests/load/payment_stress_test.js` script measures acceptance throughput on a local simulated stack. Check settlement lag and run the reconciler after the queue drains.
 
 ## Verification
+
+In [three 8,192-payment Kubernetes runs](docs/verification/cluster.md), all payments settled, each of 64 replays per run returned the original ID, and reconciliation found zero issues. Ready gateways rose from two to five. All three runs detected a new PostgreSQL primary after 13 seconds. HTTP acceptance exceeded 190 payments per second in each burst, while the 95th percentile time to settlement was 29.2–44.8 seconds. These baseline runs used sequential fraud consumers, a simulated provider and three nodes on a single CI runner.
+
+### Earlier local measurements
 
 Measured locally on Windows with Docker Desktop, PostgreSQL 15 and Redis 7, using simulated payments and the fallback fraud rules. Runs started from commit `46257197` plus the fixes described in the [verification report](docs/verification/windows-verification-report.md).
 
