@@ -128,12 +128,31 @@ These are individual warm query plans on synthetic data. The second sender's 50,
 The 23-hour limit is a local safeguard for Stripe test **creates**. The request key is `payment:<payment UUID>` or `refund:<refund UUID>`. A bound reference can be retrieved past that limit. An unknown outcome remains reserved. The failed job itself is the review case.
 
 1. A database administrator grants a separate active account access by inserting its user UUID into `payment_reviewers(user_id)`. No public endpoint grants this permission. Removing the row revokes access. Neither participant can review their own transfer.
-2. With that account's Bearer token, call `GET /api/v1/reviews`. Pages contain at most 50 rows. Pass `next` as `?after=`. The response includes the job ID, payment ID, amount and up to five signed callback references. A reference is a lead for investigation.
+2. With that account's Bearer token, call `GET /api/v1/reviews`. Pages contain at most 50 rows in job UUID order. Pass `next` as `?after=` until it is null. Even a full page returns null if no other eligible job was visible to that query. Restart from the first page to catch new cases with earlier UUIDs. The response includes the job ID, payment ID, amount and up to five signed callback references. A reference is a lead for investigation.
 3. Check the test provider's record. Call `POST /api/v1/reviews/:jobId/verify` with `{"intentId":"pi_..."}` for a charge or `{"refundId":"re_..."}` for a refund. The gateway retrieves that object from the configured Stripe test account. There is no endpoint to force success, release funds by hand or submit a new charge.
 4. Verification checks the reference, test mode, internal payment UUID, currency, original amount and received amount. A success queues settlement. A zero-received charge cancellation releases the reservation. For a refund, the reference must match the original payment intent, refund UUID, currency and amount. A confirmed refund failure or cancellation releases the return hold and reopens any associated approved dispute. The gateway rechecks reviewer access and the payment under lock after the network call.
 5. A mismatched or unfinished intent returns `409`. An unavailable lookup returns `503`. Both preserve the reservation and record the attempt. An already closed, inaccessible or missing case returns `404`. Concurrent successful reviews can resolve a case once.
 
 A signed final webhook is reduced to event ID, payment and intent IDs, cents, outcome and receipt time. It cannot establish the initial binding. If it arrives early, the binding transaction checks the inbox for an exact match. Two conflicting early outcomes leave the worker polling. Neither the raw webhook nor a client secret goes into the inbox.
+
+### Provider review query plans
+
+The [review queries](../gateway/src/services/reviewQueries.js) look up one ledger row per failed job using the existing unique payment index. A missing or malformed payment ID cannot trigger a provider lookup or break a page. Such jobs stay failed and need separate investigation. The list can still examine every failed job after the cursor, including jobs the reviewer cannot act on.
+
+Install the gateway dependencies, set `TEST_DATABASE_URL` to disposable PostgreSQL and run `node tests/load/review_plan.cjs`. The script checks both pages and the charge and refund lookups before and during locking. It prints warm `EXPLAIN (ANALYZE, BUFFERS)` results and drops its private schema.
+
+In one local PostgreSQL 18.6 comparison, both versions used the same 100,000 synthetic transfers. Of 10,000 approved reservations, 59 charges and one refund had failed jobs. The previous join at `7038855` scanned all 10,000 reservations on each query. The new first page did 60 indexed payment lookups and fetched 51 rows to return 50 with a cursor. Each individual review looked up one candidate payment. A refund also needs its original transfer.
+
+| Query | Shared blocks before | Shared blocks after |
+| --- | ---: | ---: |
+| First page | 10,527 | 410 |
+| Final 10 cases | 10,347 | 87 |
+| Charge lookup | 249 | 10 |
+| Charge recheck under lock | 255 | 16 |
+| Refund lookup | 253 | 14 |
+| Refund recheck under lock | 259 | 20 |
+
+Counts include shared buffer hits and reads, including repeated visits. Plans depend on data distribution and PostgreSQL statistics. The fixture has no callback history, concurrent writes or network calls to a provider.
 
 ## Scaling and monitoring
 

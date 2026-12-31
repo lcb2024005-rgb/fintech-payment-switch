@@ -429,6 +429,67 @@ test('a slow provider does not stall publishing and shutdown drains the provider
   }
 });
 
+test('review pages return a cursor only for remaining eligible jobs and tolerate malformed payloads', async () => {
+  await pool.query('INSERT INTO payment_reviewers(user_id) VALUES ($1),($2)',[reviewer,alice]);
+  const payments = Array.from({length:100},()=>randomUUID());
+  await pool.query(`INSERT INTO ledger_entries(payment_id,sender_id,recipient_id,amount,type,status,metadata)
+    SELECT payment_id,$1,$2,0.50,'payment','pending','{"flow":"v2","provider":"stripe-test"}'
+    FROM unnest($3::uuid[]) payment_id`,[alice,bob,payments]);
+  await pool.query("UPDATE ledger_entries SET status='approved',fraud_score=0.1 WHERE payment_id=ANY($1)",[payments]);
+  const { rows } = await pool.query(`INSERT INTO outbox_events(event_type,payload,status)
+    SELECT 'charge',jsonb_build_object('paymentId',payment_id),'failed'
+    FROM unnest($1::uuid[]) payment_id RETURNING id`,[payments]);
+  const jobs = rows.map(r=>r.id).sort();
+  const invalid = [{}, {paymentId:null}, {paymentId:'not-a-uuid'}, {paymentId:{id:payments[0]}},
+    {paymentId:payments[0].replaceAll('-','')}, {paymentId:'{'+payments[0]+'}'}];
+  const bad = await pool.query(`INSERT INTO outbox_events(event_type,payload,status)
+    SELECT 'charge',payload,'failed' FROM jsonb_array_elements($1::jsonb) payload RETURNING id`,
+    [JSON.stringify(invalid)]);
+
+  const first = await get(reviewer,'/reviews').expect(200);
+  assert.deepEqual(first.body.reviews.map(r=>r.jobId),jobs.slice(0,50));
+  assert.equal(first.body.next,jobs[49]);
+  const last = await get(reviewer,'/reviews?after='+first.body.next).expect(200);
+  assert.deepEqual(last.body.reviews.map(r=>r.jobId),jobs.slice(50));
+  assert.equal(last.body.next,null);
+  assert.deepEqual((await get(alice,'/reviews')).body,{reviews:[],next:null});
+  await get(reviewer,'/reviews?after=invalid').expect(400);
+
+  let lookups = 0;
+  stripe.paymentIntents.retrieve = async () => { lookups++; return receipt(payments[0]); };
+  for (const {id} of bad.rows) {
+    await post(reviewer,'/reviews/'+id+'/verify',{intentId:'pi_recovered'}).expect(404);
+  }
+  assert.equal(lookups,0);
+  assert.equal((await one("SELECT count(*) FROM outbox_events WHERE status='failed'")).count,
+    String(jobs.length+invalid.length));
+});
+
+test('review verification locks only the chosen payment and protects the reviewer grant', async () => {
+  await pool.query('INSERT INTO payment_reviewers(user_id) VALUES ($1)',[reviewer]);
+  const chosen = await create(), other = await create();
+  const job = await approve(chosen);
+  await approve(other);
+  await pool.query("UPDATE outbox_events SET status='failed' WHERE event_type='charge'");
+  const { lock } = gateway('./src/services/reviewQueries');
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await client.query(lock,[reviewer,job,'charge']);
+    assert.deepEqual(result.rows.map(r=>r.payment_id),[chosen]);
+    const probe = 'SELECT payment_id FROM ledger_entries WHERE payment_id=$1 FOR UPDATE NOWAIT';
+    assert.equal((await pool.query(probe,[other])).rowCount,1);
+    await assert.rejects(pool.query(probe,[chosen]),{code:'55P03'});
+    await assert.rejects(pool.query('SELECT user_id FROM payment_reviewers WHERE user_id=$1 FOR UPDATE NOWAIT',
+      [reviewer]),{code:'55P03'});
+    await assert.rejects(pool.query('SELECT id FROM users WHERE id=$1 FOR UPDATE NOWAIT',
+      [reviewer]),{code:'55P03'});
+  } finally {
+    await client.query('ROLLBACK');
+    client.release();
+  }
+});
+
 test('an expired unknown charge requires a reviewer and exact provider evidence', async () => {
   const id = await create();
   const job = await approve(id);

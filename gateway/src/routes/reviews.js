@@ -21,8 +21,7 @@ router.get('/', async (req, res, next) => {
   try {
     const { after } = req.query;
     if (after !== undefined && !validId(after)) return res.status(400).json({ error: 'Invalid cursor' });
-    const reviews = await listReviews(req.user.id, after);
-    return res.json({ reviews, next: reviews.length === 50 ? reviews.at(-1).jobId : null });
+    return res.json(await listReviews(req.user.id, after));
   } catch (err) {
     return next(err);
   }
