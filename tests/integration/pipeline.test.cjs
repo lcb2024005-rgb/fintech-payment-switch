@@ -18,7 +18,7 @@ if (!TEST_DATABASE_URL || !TEST_REDIS_URL) throw Error('Set TEST_DATABASE_URL an
 Object.assign(process.env, {
   NODE_ENV:'test', PAYMENT_PROVIDER:process.env.TEST_PROVIDER || 'stripe-test', DATABASE_URL:TEST_DATABASE_URL, REDIS_URL:TEST_REDIS_URL,
   PGOPTIONS:'-c search_path='+schema+',public', LEDGER_BLOCK_MS:'250',
-  FRAUD_STREAM_NAME:schema+':fraud', LEDGER_STREAM_NAME:schema+':ledger',
+  FRAUD_STREAM_NAME:schema+':fraud', FRAUD_CONSUMER_GROUP:'pipeline-fraud', LEDGER_STREAM_NAME:schema+':ledger',
   DLQ_STREAM_NAME:schema+':dlq', AUTO_BLOCK_IP:'false', HOURLY_SEND_LIMIT:'10000', FALLBACK_THRESHOLD:'0.55',
   JWT_SECRET:randomUUID(), STRIPE_SECRET_KEY:'sk_test_offline',
 });
@@ -41,7 +41,42 @@ const app = gateway('./src/app');
 const request = gateway('supertest');
 const stripe = gateway('./src/config/stripe');
 
-test('HTTP → fraud worker → provider → ledger, with approved and blocked payments', {timeout:60000}, async () => {
+// Stop between publication and processing, with the delivery already pending.
+// Delete only this test's stream, including its consumer group and pending list.
+async function loseAndRecover(t, stream, group, event, paymentId, expectedState) {
+  assert.ok(stream.startsWith(schema + ':'));
+  await redis.xgroup('CREATE',stream,group,'0');
+  const [[, deliveries]] = await redis.xreadgroup('GROUP',group,'lost','STREAMS',stream,'>');
+  assert.deepEqual(deliveries.map(([,fields])=>fields),[['payment_id',paymentId]]);
+  assert.equal((await redis.xpending(stream,group))[0],1);
+  assert.equal(await redis.del(stream),1);
+  assert.equal(await redis.exists(stream),0);
+
+  const job = await pool.query(`
+    SELECT e.id, e.attempts, e.status, e.next_attempt_at > now() + interval '4 minutes' AS deferred,
+           p.status AS payment_state, s.payment_id AS posting
+    FROM outbox_events e JOIN ledger_entries p ON e.payload->>'paymentId'=p.payment_id::text
+    LEFT JOIN settlements s ON s.payment_id=p.payment_id
+    WHERE p.payment_id=$1 AND e.event_type=$2`, [paymentId,event]);
+  assert.equal(job.rowCount,1);
+  const { id, ...state } = job.rows[0];
+  assert.deepEqual(state,{attempts:1,status:'pending',deferred:true,payment_state:expectedState,posting:null});
+  assert.equal(await processBatch('streams'),0,'Publication was retried before the scheduled check');
+  assert.equal(await redis.exists(stream),0);
+
+  // Advance only this job's five-minute check. No synthetic XADD or status changes.
+  await pool.query('UPDATE outbox_events SET next_attempt_at=now() WHERE id=$1',[id]);
+  const claims = await Promise.all([processBatch('streams'),processBatch('streams')]);
+  assert.deepEqual(claims.sort(),[0,1]);
+  const replay = await redis.xrange(stream,'-','+');
+  assert.deepEqual(replay.map(([,fields])=>fields),[['payment_id',paymentId]]);
+  const { rows } = await pool.query('SELECT attempts,status FROM outbox_events WHERE id=$1',[id]);
+  assert.deepEqual(rows,[{attempts:2,status:'pending'}]);
+  t.diagnostic(event + ' stream lost with a pending delivery. Two concurrent publisher calls restored one entry.');
+  return id;
+}
+
+test('HTTP → fraud worker → provider → ledger, with approved and blocked payments', {timeout:60000}, async t => {
   const sender = randomUUID(), recipient = randomUUID();
   const token = gateway('jsonwebtoken').sign({id:sender},process.env.JWT_SECRET);
   const charges = [];
@@ -78,14 +113,34 @@ test('HTTP → fraud worker → provider → ledger, with approved and blocked p
         }));
       }
     }
+    const send = async amount => {
+      const r = await request(app).post('/api/v1/payments').set('Authorization','Bearer '+token)
+        .set('Idempotency-Key',randomUUID()).send({recipientId:recipient,amount});
+      assert.equal(r.status,201,r.text);
+      return r.body.payment.id;
+    };
+    const ids = [await send('10.01')];
+    const recovered = [];
+    if (!external) {
+      assert.equal(await processBatch('streams'),1);
+      recovered.push(await loseAndRecover(t, process.env.FRAUD_STREAM_NAME,
+        process.env.FRAUD_CONSUMER_GROUP,'fraud_check',ids[0],'pending'));
+      const held = await request(app).get('/api/v1/wallets/'+sender).set('Authorization','Bearer '+token);
+      assert.equal(held.status,200,held.text);
+      assert.equal(held.body.wallet.balance,11000);
+      assert.equal(held.body.wallet.availableBalance,10989.99);
+    }
+    ids.push(await send('10000.00'));
     const pump = async () => {
       if (!external) {
         await processBatch();
         if (!loop) {
-          // A crashed replica read the only settlement and never acknowledged it.
+          if (!await redis.xlen(stream)) return;
+          recovered.push(await loseAndRecover(t,stream,group,'settlement',ids[0],'completed'));
+          // A crashed replica read the restored settlement and never acknowledged it.
           // Age its pending entry in Redis instead of sleeping for a minute.
+          await redis.xgroup('CREATE',stream,group,'0');
           const batch = await redis.xreadgroup('GROUP',group,'stopped','COUNT',1,'STREAMS',stream,'>');
-          if (!batch?.length) return;
           const [[messageId,fields]] = batch[0][1];
           assert.deepEqual(fields,['payment_id',ids[0]]);
           assert.deepEqual(await redis.xclaim(stream,group,'stopped',0,messageId,'IDLE',65000,'JUSTID'),[messageId]);
@@ -102,14 +157,6 @@ test('HTTP → fraud worker → provider → ledger, with approved and blocked p
       'asyncio.run(worker.start())',
     ].join('\n')], {cwd:path.join(root,'ai-engine'), stdio:'inherit', windowsHide:true});
     if (external) loop = consumer.start();
-    else await redis.xgroup('CREATE',stream,group,'0','MKSTREAM');
-    const ids = [];
-    for (const amount of ['10.01','10000.00']) {
-      const r = await request(app).post('/api/v1/payments').set('Authorization','Bearer '+token)
-        .set('Idempotency-Key',randomUUID()).send({recipientId:recipient,amount});
-      assert.equal(r.status,201,r.text);
-      ids.push(r.body.payment.id);
-    }
     // Include an untrusted copy with an understated amount.
     await redis.xadd(process.env.FRAUD_STREAM_NAME,'*','payment_id',ids[1],'amount','0.01');
     let states;
@@ -125,6 +172,13 @@ test('HTTP → fraud worker → provider → ledger, with approved and blocked p
     const balances = await pool.query('SELECT balance FROM wallets WHERE user_id IN ($1,$2) ORDER BY balance',[sender,recipient]);
     assert.deepEqual(balances.rows.map(w=>w.balance),['10.01','10989.99']);
     if (!external) {
+      // A later verification pass must retire both jobs once the payment has settled.
+      assert.equal(recovered.length,2);
+      await pool.query('UPDATE outbox_events SET next_attempt_at=now() WHERE id=ANY($1)',[recovered]);
+      assert.equal(await processBatch('streams'),2);
+      const retired = await pool.query(`SELECT id FROM outbox_events WHERE id=ANY($1)
+        AND status='processed' AND attempts=3 AND processed_at IS NOT NULL`,[recovered]);
+      assert.equal(retired.rowCount,2);
       // Lose the group, then publish a duplicate before it can be rebuilt.
       // The same running consumer must replay it from zero and drain its PEL.
       const drain = async () => {
@@ -164,12 +218,6 @@ test('HTTP → fraud worker → provider → ledger, with approved and blocked p
     // hourly limit, so only one can be approved, in whichever order they are decided.
     stripe.paymentIntents.create = async params =>
       ({...params, amount_received:params.amount, id:'pi_'+params.metadata.internal_payment_id, status:'succeeded'});
-    const send = async amount => {
-      const r = await request(app).post('/api/v1/payments').set('Authorization','Bearer '+token)
-        .set('Idempotency-Key',randomUUID()).send({recipientId:recipient,amount});
-      assert.equal(r.status,201,r.text);
-      return r.body.payment.id;
-    };
     const parts = await Promise.all([send('5100.10'),send('5100.20')]);
     const settled = async (list, expected) => {
       let rows;

@@ -176,6 +176,25 @@ After [installing the test dependencies](../README.md#testing), set `TEST_DATABA
 
 The exercise uses a simulated provider, a supplied fraud approval and an in-memory stream substitute. It tests a logical restore on the same server. A real recovery also needs independent backup storage, a tested server rebuild and reconciliation of activity after the snapshot.
 
+## Redis stream loss drill
+
+Deleting a stream also destroys its pending list and consumer groups. A new consumer cannot claim a vanished entry. The publisher keeps the PostgreSQL job pending after a successful Redis write and schedules a check five minutes later. If a payment is still pending fraud review or awaiting settlement, the publisher sends its ID again. Once the payment has moved past that stage, the publisher closes the job.
+
+With the [test dependencies](../README.md#testing), a disposable PostgreSQL database and Redis 7, run the default pipeline from the repository root.
+
+```powershell
+$env:TEST_PROVIDER = 'stripe-test'
+npm.cmd --prefix gateway run test:pipeline
+```
+
+This test replaces the Stripe SDK calls locally. For one $10.01 payment it deletes the randomly named fraud stream after a consumer reads the entry without acknowledging it. It repeats the fault on the settlement stream after the provider reports success.
+
+For each loss, the test checks that the payment has no posting, the original job is pending and the publisher waits for its scheduled check. It advances only that job's due time in the test schema and races two publisher calls. Exactly one must claim the job and restore one delivery. The fraud worker and ledger then consume the restored work. The ledger also recovers a delivery abandoned by another consumer.
+
+The payer's $11,000 balance must show $10,989.99 available while the initial reservation is open. The test requires one charge, one posting, both recovered jobs closed on their next check and a refund that restores the original balances. It ends with reconciliation. This exercises stream deletion with PostgreSQL intact. It does not measure elapsed recovery time or simulate Redis server failover.
+
+Five consecutive local runs passed on Windows with PostgreSQL 18.6, Node 26.13.0 and a fresh fakeredis 2.42.1 server per run. Across ten deleted streams, each publisher race restored one entry. All five runs reconciled without findings. The CI pipeline runs this same drill against Redis 7.
+
 ## Repeat the checks
 
 Run the [test commands](../README.md#testing) with disposable services. `tests/integration/recovery.test.cjs` includes reordered signed callbacks, a delayed response across lease takeover, reviewer revocation during lookup, migration from a populated older schema, simultaneous refund requests and duplicate settlement.

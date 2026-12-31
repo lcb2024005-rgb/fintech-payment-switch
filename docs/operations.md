@@ -120,7 +120,7 @@ Each ledger process registers a distinct consumer name, including when two worke
 
 An invalid payment ID goes to `ledger:settlements:dlq` with the source message ID and a fixed error. A failed dead-letter write leaves the entry pending. A database failure on a valid payment also leaves it pending for recovery. Inspect `XPENDING ledger:settlements settlement-group` and `XRANGE ledger:settlements:dlq - + COUNT 10`, substituting configured names as needed. Investigate malformed IDs at the publisher. Both stream keys must be on the same Redis server.
 
-If the settlement group disappears, the worker recreates it from the beginning of the surviving stream. It resets its pending scan and retries a lost group creation reply. The ledger health endpoint reports degraded while the group is being rebuilt. An empty stream after Redis data loss requires the PostgreSQL outbox to republish unfinished settlements on its next check, normally within five minutes of the previous publication.
+If the settlement group disappears, the worker recreates it from the beginning of the surviving stream. It resets its pending scan and retries a lost group creation reply. The ledger health endpoint reports degraded while the group is being rebuilt. After [complete stream loss](recovery.md#redis-stream-loss-drill), check the payment's pending outbox job and its `next_attempt_at`. The publisher rechecks unfinished settlements five minutes after the previous publication. A future retry can be waiting even when queue lag is zero.
 
 During recovery, check the ledger heartbeat, the pending count for the settlement group and the payment timeline. Leave pending messages in place for recovery. Run reconciliation after the backlog drains.
 
