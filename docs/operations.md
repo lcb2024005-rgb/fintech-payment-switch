@@ -51,7 +51,7 @@ Use the gateway prefix `/api/v1` and a bearer token. Each write needs a fresh `I
 | POST `/admin/payments/:id/review` | Acknowledge a blocked or failed entry once. This cannot replay payments, release reservations or change a fraud decision. |
 | POST `/admin/payments/:id/decision` | Set `decision` to `approved` or `rejected`. Approval includes a refund ID. |
 | GET `/admin/cases` fields | `blockReason` is `fraud_score` or `hourly_limit` for payments blocked by this version. Earlier blocks omit it. |
-| GET `/admin/reconciliation` | Run the same read-only snapshot as the CLI. Returns a count and up to 100 findings. |
+| GET `/admin/reconciliation` | Run the same read-only checks as the CLI, including [missing dispatch jobs](recovery.md#postgresql-restore-drill). Returns a count and up to 100 findings. |
 
 ## Alerts and response
 

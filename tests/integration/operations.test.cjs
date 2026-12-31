@@ -234,7 +234,7 @@ test('health alerts, review queues and read-only reconciliation report actual an
   assert.match(metrics.text,/payment_stalled_total_current 1/);
   assert.match(metrics.text,/payment_worker_up\{worker="ledger"\} 0/);
   const issues=await get(operator,'admin/reconciliation').expect(200);
-  assert.equal(issues.body.issues[0].issue,'stalled payment');
+  assert.deepEqual(issues.body.issues.map(r=>r.issue),['missing fraud_check job','stalled payment']);
   await run("UPDATE ledger_entries SET status='blocked',fraud_score=.90 WHERE payment_id=$1",id);
   assert.equal((await get(operator,'admin/cases?queue=blocked')).body.cases[0].id,id);
   await write(operator,'admin/payments/'+id+'/review',{}).expect(200);

@@ -152,6 +152,30 @@ Both migrations are transactional and repeatable. Migration 004 installs the his
 
 The SQL triggers guard against application mistakes. The demo shares a database owner across services. Administrative access can bypass these controls. Protect the database and use only disposable test funds.
 
+## PostgreSQL restore drill
+
+An archive can restore balanced wallets yet leave a confirmed payment without a job to settle it. Run reconciliation before resuming workers. The CLI and Operations check the payment ID and event type for each unfinished v2 entry in one database snapshot. The check flags missing jobs immediately, even before the 15-minute stall alert.
+
+| Database state | Required outbox event |
+| --- | --- |
+| Pending payment | `fraud_check` |
+| Approved or processing payment | `charge` |
+| Approved or processing refund | `refund` |
+| Completed payment or refund awaiting settlement | `settlement` |
+
+Leased work and scheduled retries remain pending. A processed event cannot resume work. A failed event already generates its own finding. If a job is missing, keep writers paused and compare the restored outbox, event history, source records and provider receipts. Resolve the discrepancy before replaying anything. The reconciler never submits a charge or edits a balance.
+
+### Run the synthetic drill
+
+After [installing the test dependencies](../README.md#testing), set `TEST_DATABASE_URL` to a disposable local PostgreSQL instance with schema creation rights. Use a plain connection URL on `127.0.0.1` or `localhost` without query options. Put matching versions of `pg_dump` and `pg_restore` on your path. Run `npm --prefix gateway run test:restore`. CI uses the PostgreSQL service container's own tools.
+
+1. The [test](../tests/integration/restore.test.cjs) creates a private schema, funds a wallet with $100, settles $12.34 and confirms a $2.34 refund. It discards the refund's settlement message.
+2. It dumps only the generated schema to memory. It renames the original, restores the archive in one transaction and compares database rows in both directions, including replay keys, pending jobs and audit history.
+3. It removes the refund job inside a transaction. Reconciliation must report `missing settlement job`. The test rolls back that fault, replays the original API requests and checks their saved responses.
+4. It advances the restored job's delivery check and delivers the refund twice. The payer must finish with $90 and the merchant with $10. There must be two settlements, one per movement, intact history protections and no reconciliation findings. The test removes both temporary schemas.
+
+The exercise uses a simulated provider, a supplied fraud approval and an in-memory stream substitute. It tests a logical restore on the same server. A real recovery also needs independent backup storage, a tested server rebuild and reconciliation of activity after the snapshot.
+
 ## Repeat the checks
 
 Run the [test commands](../README.md#testing) with disposable services. `tests/integration/recovery.test.cjs` includes reordered signed callbacks, a delayed response across lease takeover, reviewer revocation during lookup, migration from a populated older schema, simultaneous refund requests and duplicate settlement.

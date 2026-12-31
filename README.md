@@ -25,7 +25,7 @@ The Node.js gateway reserves funds, the Python fraud engine scores a payment, an
 | A large transfer is split to stay under the fraud threshold | **Hourly send limit.** The fraud worker locks the sender's wallet and totals approved payments before approving another. Parallel workers cannot each approve a part. |
 | Two opposing transfers deadlock | Wallets are always locked in `user_id` order. |
 | Floating-point money errors | Strict decimal parsing into integer cents at the API boundary; `NUMERIC` in PostgreSQL. |
-| Silent ledger drift | A read-only **reconciler** rebuilds every balance from opening credits and settlements and flags mismatches. |
+| Silent ledger drift or missing work after a restore | A read-only **reconciler** rebuilds balances and checks that every open transfer has its next durable job. The [restore drill](docs/recovery.md#postgresql-restore-drill) recovers a confirmed refund after losing its queue message. |
 | A signed webhook arrives before the charge response | A durable inbox deduplicates events and matches the independently bound intent ID and amount. |
 | A worker disappears after calling the provider | Workers poll known references even after the create window closes. Unknown outcomes go to an audited review queue. |
 | A slow provider blocks delivery | Separate, horizontally scalable publishers and charge workers claim disjoint sets of jobs with `SKIP LOCKED`. |
@@ -194,6 +194,7 @@ Compose publishes every port on `127.0.0.1` only. The Nginx file in `infra/nginx
 | Ledger unit tests (`node:test`) | `npm --prefix ledger-service test` | nothing |
 | Fraud engine tests (pytest) | `python -m pytest ai-engine/tests -q` | nothing |
 | PostgreSQL integration | `npm --prefix gateway run test:integration` | PostgreSQL |
+| [PostgreSQL restore drill](docs/recovery.md#postgresql-restore-drill) | `npm --prefix gateway run test:restore` | Disposable local PostgreSQL, matching `pg_dump` and `pg_restore` |
 | [Wallet statement query plans](docs/recovery.md#wallet-statement-pagination) | `node tests/load/statement_plan.cjs` | Disposable PostgreSQL via `TEST_DATABASE_URL` |
 | End-to-end pipeline | `npm --prefix gateway run test:pipeline` | PostgreSQL, Redis 7, Python |
 
@@ -211,6 +212,7 @@ python -m pytest ai-engine/tests -q
 $env:TEST_DATABASE_URL = 'postgresql://gateway_user:gateway_secret_password@127.0.0.1:5432/payments_db'
 $env:TEST_REDIS_URL = 'redis://127.0.0.1:6379'
 npm.cmd --prefix gateway run test:integration
+npm.cmd --prefix gateway run test:restore
 npm.cmd --prefix gateway run test:pipeline
 $env:TEST_PROVIDER = 'simulated'
 npm.cmd --prefix gateway run test:pipeline

@@ -12,6 +12,7 @@
     "lint": "eslint src/ --ext .js",
     "lint:fix": "eslint src/ --ext .js --fix",
     "test:pipeline": "node --test ../tests/integration/pipeline.test.cjs",
+    "test:restore": "node --test ../tests/integration/restore.test.cjs",
     "reconcile": "node ../scripts/reconcile_ledger.js",
     "seed": "node ../scripts/seed.js"
   },

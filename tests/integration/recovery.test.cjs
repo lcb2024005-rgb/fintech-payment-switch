@@ -139,6 +139,41 @@ test('a lost HTTP acceptance response can be retried without a second reservatio
   assert.equal(await available(),96.79);
 });
 
+test('reconciliation identifies lost work immediately, including processing and refund jobs', async () => {
+  const { reconcile } = gateway('./src/services/reconcile');
+  const check = async (id, event) => {
+    assert.deepEqual(await reconcile(pool),[]);
+    const db = await pool.connect();
+    try {
+      await db.query('BEGIN');
+      // A stale processed record cannot drive recovery. Leave the other jobs intact.
+      const result = await db.query(`UPDATE outbox_events SET status='processed'
+        WHERE payload->>'paymentId'=$1 AND event_type=$2 AND status='pending'`,[id,event]);
+      assert.equal(result.rowCount,1);
+      const issues = await reconcile(db);
+      assert.deepEqual(issues.map(r=>[r.id,r.issue]),[[id,'missing '+event+' job']]);
+    } finally {
+      await db.query('ROLLBACK');
+      db.release();
+    }
+  };
+  const id = await create();
+  await check(id,'fraud_check');
+  const job = await approve(id);
+  await check(id,'charge');
+  stripe.paymentIntents.create = async () => ({...receipt(id),status:'processing',amount_received:0});
+  await processBatch('charges');
+  assert.equal(await state(id),'processing');
+  await check(id,'charge');
+  await pool.query("UPDATE outbox_events SET next_attempt_at=now() WHERE id=$1",[job]);
+  stripe.paymentIntents.retrieve = async () => receipt(id);
+  await processBatch('charges');
+  await check(id,'settlement');
+  await ledger.settle({payment_id:id});
+  const result = await post(bob,'/payments/'+id+'/refunds',{amount:'2.34',reason:'Wrong size'}).expect(202);
+  await check(result.body.refund.id,'refund');
+});
+
 test('upgrading twice preserves the original lifecycle without inventing events', async () => {
   const id = await create();
   await approve(id);

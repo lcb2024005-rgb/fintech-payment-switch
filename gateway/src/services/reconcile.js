@@ -7,6 +7,15 @@ async function reconcile(db) {
       UNION ALL SELECT recipient_id,currency,amount FROM settlements
     ), expected AS (
       SELECT user_id,currency,SUM(amount) AS balance FROM movements GROUP BY user_id,currency
+    ), required_jobs AS (
+      SELECT payment_id, CASE
+        WHEN status='pending' THEN 'fraud_check'
+        WHEN status='completed' THEN 'settlement'
+        WHEN type='refund' THEN 'refund'
+        ELSE 'charge'
+      END AS event_type
+      FROM ledger_entries WHERE type IN ('payment','refund') AND metadata->>'flow'='v2'
+        AND status IN ('pending','approved','processing','completed')
     ), anomalies AS (
       SELECT 'wallet balance mismatch' AS issue, COALESCE(w.user_id,e.user_id) AS id,
         w.balance AS actual, COALESCE(e.balance,0) AS expected
@@ -48,6 +57,13 @@ async function reconcile(db) {
         AND created_at<NOW()-INTERVAL '15 minutes'
       UNION ALL
       SELECT 'failed outbox event',id,NULL,NULL FROM outbox_events WHERE status='failed'
+      UNION ALL
+      -- Leased work is still pending. Quarantined jobs are reported above.
+      -- A processed row alone cannot resume an unfinished transfer after restore.
+      SELECT 'missing ' || j.event_type || ' job', j.payment_id,NULL,NULL FROM required_jobs j
+      WHERE NOT EXISTS (
+        SELECT 1 FROM outbox_events e WHERE (e.status='pending' OR e.status='failed')
+          AND e.event_type=j.event_type AND e.payload->>'paymentId'=j.payment_id::text)
       UNION ALL
       SELECT 'missing wallet',u.id,NULL,NULL FROM users u LEFT JOIN wallets w ON w.user_id=u.id
       WHERE w.id IS NULL
