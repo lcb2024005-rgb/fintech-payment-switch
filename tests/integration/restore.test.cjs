@@ -109,14 +109,18 @@ test('a PostgreSQL archive preserves replay keys and resumes a confirmed refund 
       await compareCopies();
       assert.deepEqual(await reconcile(pool),[]);
 
-      // A partial restore can balance today but leave no way to finish a
-      // confirmed refund. Verify detection in a transaction, then undo the fault.
+      // A partial restore can balance today but lose both the provider outcome
+      // in the timeline and the job to settle it. Leave the protected table intact.
       const check = await pool.connect();
       try {
         await check.query('BEGIN');
         await check.query("DELETE FROM outbox_events WHERE event_type='settlement' AND payload->>'paymentId'=$1",[ref]);
+        await check.query(`CREATE TEMP TABLE payment_events ON COMMIT DROP AS
+          SELECT * FROM ${schema}.payment_events WHERE payment_id<>$1 OR status<>'completed'`,[ref]);
         const issues = await reconcile(check);
-        assert.deepEqual(issues.map(r=>[r.id,r.issue]),[[ref,'missing settlement job']]);
+        assert.deepEqual(issues.map(r=>[r.id,r.issue]),[
+          [ref,'missing settlement job'],[ref,'payment history mismatch'],
+        ]);
       } finally {
         await check.query('ROLLBACK');
         check.release();

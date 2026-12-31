@@ -36,20 +36,47 @@ CREATE OR REPLACE VIEW account_postings AS
   UNION ALL SELECT payment_id,NULL::uuid,-amount,currency,created_at FROM ledger_entries
     WHERE type='topup' AND status='completed';
 
-CREATE TABLE IF NOT EXISTS payment_events (
-  sequence bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  payment_id uuid NOT NULL REFERENCES ledger_entries(payment_id),
-  status varchar(20) NOT NULL,
-  recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-  snapshot boolean NOT NULL DEFAULT false,
-  UNIQUE (payment_id,status)
-);
+-- Only a first installation can establish a baseline. Never disguise missing
+-- events in an existing history table by reseeding it on a migration rerun.
+DO $$
+BEGIN
+  IF to_regclass(format('%I.payment_events',current_schema())) IS NULL THEN
+    CREATE TABLE payment_events (
+      sequence bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+      payment_id uuid NOT NULL REFERENCES ledger_entries(payment_id),
+      status varchar(20) NOT NULL,
+      recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+      snapshot boolean NOT NULL DEFAULT false,
+      UNIQUE (payment_id,status)
+    );
+    INSERT INTO payment_events(payment_id,status,snapshot)
+      SELECT payment_id,status,true FROM ledger_entries
+      WHERE type IN ('payment','refund') AND metadata->>'flow'='v2';
+  END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS payment_events_order ON payment_events(payment_id,sequence);
 
-INSERT INTO payment_events(payment_id,status,snapshot)
-  SELECT payment_id,status,true FROM ledger_entries
-  WHERE type IN ('payment','refund') AND metadata->>'flow'='v2'
-  ON CONFLICT (payment_id,status) DO NOTHING;
+-- Use the same transition rules for live writes and read-only reconciliation.
+CREATE OR REPLACE FUNCTION valid_transfer_step(kind text, old_state text, new_state text)
+RETURNS boolean LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
+  SELECT (kind='payment' AND old_state='pending' AND new_state IN ('approved','blocked','canceled'))
+      OR (old_state='approved' AND new_state IN ('processing','completed','failed'))
+      OR (old_state='processing' AND new_state IN ('completed','failed'))
+      OR (old_state='completed' AND new_state='settled')
+$$;
+
+CREATE OR REPLACE FUNCTION check_payment_event() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.snapshot OR NOT EXISTS (
+    SELECT FROM ledger_entries WHERE payment_id=NEW.payment_id AND status=NEW.status
+      AND type IN ('payment','refund') AND metadata->>'flow'='v2'
+  ) THEN
+    RAISE EXCEPTION 'Event does not match the current transfer' USING ERRCODE='23514';
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER check_payment_event_insert BEFORE INSERT ON payment_events
+  FOR EACH ROW EXECUTE FUNCTION check_payment_event();
 
 CREATE TABLE IF NOT EXISTS payment_reviewers (
   user_id uuid PRIMARY KEY REFERENCES users(id)
@@ -136,10 +163,7 @@ BEGIN
       RAISE EXCEPTION 'Cannot change payment facts' USING ERRCODE='23514';
     END IF;
     IF NEW IS NOT DISTINCT FROM OLD THEN RETURN NEW; END IF;
-    IF NOT ((OLD.status='pending' AND NEW.status IN ('approved','blocked','canceled'))
-         OR (OLD.status='approved' AND NEW.status IN ('processing','completed','failed'))
-         OR (OLD.status='processing' AND NEW.status IN ('completed','failed'))
-         OR (OLD.status='completed' AND NEW.status='settled')) THEN
+    IF NOT valid_transfer_step('payment',OLD.status,NEW.status) THEN
       RAISE EXCEPTION 'Invalid transition from % to %',OLD.status,NEW.status USING ERRCODE='23514';
     END IF;
   ELSIF NEW.status<>'pending' THEN
@@ -196,9 +220,7 @@ BEGIN
        (to_jsonb(NEW)-'status'-'provider_refund_id')
        OR (OLD.provider_refund_id IS NOT NULL AND NEW.provider_refund_id IS DISTINCT FROM OLD.provider_refund_id)
        OR NEW.provider_refund_id IS NULL
-       OR NOT ((OLD.status='approved' AND NEW.status IN ('processing','completed','failed'))
-            OR (OLD.status='processing' AND NEW.status IN ('completed','failed'))
-            OR (OLD.status='completed' AND NEW.status='settled')) THEN
+       OR NOT valid_transfer_step('refund',OLD.status,NEW.status) THEN
       RAISE EXCEPTION 'Invalid refund transition' USING ERRCODE='23514';
     END IF;
     IF NEW.status='settled' AND NOT EXISTS (

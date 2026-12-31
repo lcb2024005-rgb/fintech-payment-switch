@@ -169,11 +169,11 @@ if ($LASTEXITCODE -ne 0) { throw 'Migration 004 failed' }
 npm.cmd --prefix gateway run reconcile
 ```
 
-Both migrations are transactional and repeatable. Migration 004 installs the history and transition checks. It takes table locks. It adds a single `snapshot: true` observation for existing v2 states. Its timestamp is the migration time. It resumes lookups for processing charges and refunds with known provider references and retires stale failed jobs for final outcomes. Unknown creates stay quarantined. Investigate reconciliation output before resuming. Deploy all writers together. Rolling back after new postings requires reconciling the snapshot with intervening provider activity and refunds.
+Both migrations are transactional and repeatable. Migration 004 installs the history and transition checks and takes table locks. When it first creates `payment_events`, it adds one `snapshot: true` observation for each existing v2 transfer. Its timestamp is the migration time. Rerunning 004 leaves existing history tables intact, even if empty. It resumes lookups for processing charges and refunds with known provider references and retires stale failed jobs for final outcomes. Unknown creates stay quarantined. Investigate reconciliation output before resuming. Deploy all writers together. Rolling back after new postings requires reconciling the snapshot with intervening provider activity and refunds.
 
 The SQL triggers guard against application mistakes. The demo shares a database owner across services. Administrative access can bypass these controls. Protect the database and use only disposable test funds.
 
-If an earlier draft of migration 004 is already installed, rerun the updated migration with writers stopped to add the sender and time index. Allow time to build it on large payment histories.
+If an earlier draft of migration 004 is installed, rerun the updated migration with writers stopped before starting the new gateway. Reconciliation uses the same `valid_transfer_step` SQL function as the payment and refund triggers. Allow time to build the sender and time index on large payment histories.
 
 ## PostgreSQL restore drill
 
@@ -188,13 +188,17 @@ An archive can restore balanced wallets yet leave a confirmed payment without a 
 
 Leased work and scheduled retries remain pending. A processed event cannot resume work. A failed event already generates its own finding. If a job is missing, keep writers paused and compare the restored outbox, event history, source records and provider receipts. Resolve the discrepancy before replaying anything. The reconciler never submits a charge or edits a balance.
 
+The CLI and Operations report `payment history mismatch` once per affected transfer. Each v2 timeline must start with `pending` for a payment or `approved` for a refund, unless its first observation is a migration snapshot. Subsequent events must follow valid transitions in sequence order, and the last event must match the ledger. New event inserts must agree with the ledger's current state.
+
+On a mismatch, compare the affected payment ID with the source archive before resuming writers. A valid sequence alone cannot prove completeness. For example, a payment can move directly from `approved` to `completed`, so losing an optional `processing` event can leave a valid sequence. If an installation that previously had history has lost the entire table, restore it from backup before running 004. A missing table looks like a first installation.
+
 ### Run the synthetic drill
 
 After [installing the test dependencies](../README.md#testing), set `TEST_DATABASE_URL` to a disposable local PostgreSQL instance with schema creation rights. Use a plain connection URL on `127.0.0.1` or `localhost` without query options. Put matching versions of `pg_dump` and `pg_restore` on your path. Run `npm --prefix gateway run test:restore`. CI uses the PostgreSQL service container's own tools.
 
 1. The [test](../tests/integration/restore.test.cjs) creates a private schema, funds a wallet with $100, settles $12.34 and confirms a $2.34 refund. It discards the refund's settlement message.
 2. It dumps only the generated schema to memory. It renames the original, restores the archive in one transaction and compares database rows in both directions, including replay keys, pending jobs and audit history.
-3. It removes the refund job inside a transaction. Reconciliation must report `missing settlement job`. The test rolls back that fault, replays the original API requests and checks their saved responses.
+3. Inside a transaction it removes the refund job and uses a temporary history copy missing the refund's `completed` event. Reconciliation must report both `missing settlement job` and `payment history mismatch`. The test rolls back the faults, replays the original API requests and checks their saved responses.
 4. It advances the restored job's delivery check and delivers the refund twice. The payer must finish with $90 and the merchant with $10. There must be two settlements, one per movement, intact history protections and no reconciliation findings. The test removes both temporary schemas.
 
 The exercise uses a simulated provider, a supplied fraud approval and an in-memory stream substitute. It tests a logical restore on the same server. A real recovery also needs independent backup storage, a tested server rebuild and reconciliation of activity after the snapshot.

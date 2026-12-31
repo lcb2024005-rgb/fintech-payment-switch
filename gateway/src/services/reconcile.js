@@ -16,6 +16,11 @@ async function reconcile(db) {
       END AS event_type
       FROM ledger_entries WHERE type IN ('payment','refund') AND metadata->>'flow'='v2'
         AND status IN ('pending','approved','processing','completed')
+    ), history AS (
+      SELECT payment_id,status,snapshot,lag(status) OVER timeline AS prior_status,
+             lead(status) OVER timeline AS next_status
+      FROM payment_events
+      WINDOW timeline AS (PARTITION BY payment_id ORDER BY sequence)
     ), anomalies AS (
       SELECT 'wallet balance mismatch' AS issue, COALESCE(w.user_id,e.user_id) AS id,
         w.balance AS actual, COALESCE(e.balance,0) AS expected
@@ -57,6 +62,18 @@ async function reconcile(db) {
         AND created_at<NOW()-INTERVAL '15 minutes'
       UNION ALL
       SELECT 'failed outbox event',id,NULL,NULL FROM outbox_events WHERE status='failed'
+      UNION ALL
+      -- One finding per transfer. Snapshots establish a first observation only.
+      SELECT 'payment history mismatch',p.payment_id,NULL,NULL
+      FROM ledger_entries p LEFT JOIN history h USING(payment_id)
+      WHERE p.type IN ('payment','refund') AND p.metadata->>'flow'='v2' AND (
+        h.payment_id IS NULL
+        OR (h.prior_status IS NULL AND NOT h.snapshot
+            AND h.status<>CASE WHEN p.type='payment' THEN 'pending' ELSE 'approved' END)
+        OR (h.prior_status IS NOT NULL
+            AND (h.snapshot OR NOT valid_transfer_step(p.type,h.prior_status,h.status)))
+        OR (h.next_status IS NULL AND h.status IS DISTINCT FROM p.status))
+      GROUP BY p.payment_id
       UNION ALL
       -- Leased work is still pending. Quarantined jobs are reported above.
       -- A processed row alone cannot resume an unfinished transfer after restore.

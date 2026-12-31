@@ -177,6 +177,64 @@ test('reconciliation identifies lost work immediately, including processing and 
   await check(result.body.refund.id,'refund');
 });
 
+test('payment history rejects an outcome that the ledger has not recorded', async () => {
+  const id = await create();
+  await assert.rejects(pool.query("INSERT INTO payment_events(payment_id,status) VALUES($1,'settled')",[id]),
+    {code:'23514'});
+  const response = await get(alice,'/payments/'+id+'/events');
+  assert.deepEqual(response.body.events.map(e=>e.status),['pending']);
+  await approve(id);
+  assert.equal(await state(id),'approved');
+});
+
+test('payment history reconciliation catches damaged timelines despite balanced postings', async t => {
+  const { reconcile } = gateway('./src/services/reconcile');
+  const id = await settleOriginal(t);
+  const refundId = (await refund(bob,id,'2.34')).body.refund.id;
+  await ledger.settle({payment_id:refundId});
+  assert.deepEqual(await reconcile(pool),[]);
+  const db = await pool.connect();
+  try {
+    // Simulate an incomplete archive in a session-local copy. Keep the real history intact.
+    await db.query('BEGIN');
+    await db.query('CREATE TEMP TABLE payment_events ON COMMIT DROP AS TABLE '+schema+'.payment_events');
+    await db.query('SAVEPOINT intact');
+    const expectIssues = async ids => {
+      const issues = await reconcile(db);
+      assert.deepEqual(issues.map(row=>row.id).sort(),[...ids].sort());
+      assert.ok(issues.every(row=>row.issue==='payment history mismatch' && Number(row.issue_count)===ids.length));
+    };
+    await db.query("DELETE FROM payment_events WHERE payment_id=$1 AND status='approved'",[id]);
+    await expectIssues([id]);
+    await db.query("DELETE FROM payment_events WHERE payment_id=$1 AND status='settled'",[refundId]);
+    await expectIssues([id,refundId]);
+    await db.query('DELETE FROM payment_events');
+    await expectIssues([id,refundId]);
+    await db.query('ROLLBACK TO intact');
+    await db.query("DELETE FROM payment_events WHERE payment_id=$1 AND status='approved'",[refundId]);
+    await expectIssues([refundId]);
+    await db.query('ROLLBACK TO intact');
+    await db.query("UPDATE payment_events SET snapshot=true WHERE payment_id=$1 AND status='completed'",[id]);
+    await expectIssues([id]);
+    await db.query("DELETE FROM payment_events WHERE payment_id=$1 AND status IN ('pending','approved')",[id]);
+    await expectIssues([]); // A first migration snapshot can legitimately start at completed.
+  } finally {
+    await db.query('ROLLBACK');
+    db.release();
+  }
+  assert.deepEqual(await reconcile(pool),[]);
+});
+
+test('payment history lost from an existing schema stays visible after rerunning migration 004', async () => {
+  const id = await create();
+  // Only the test's disposable schema. Emulate restoring an empty history table.
+  await pool.query('TRUNCATE '+schema+'.payment_events');
+  await pool.query(source('migrations/004_recovery.sql'));
+  assert.equal((await one('SELECT count(*) FROM payment_events')).count,'0');
+  const issues = await gateway('./src/services/reconcile').reconcile(pool);
+  assert.deepEqual(issues.map(r=>[r.id,r.issue]),[[id,'payment history mismatch']]);
+});
+
 test('upgrading twice preserves the original lifecycle without inventing events', async () => {
   const id = await create();
   await approve(id);
