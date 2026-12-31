@@ -1,5 +1,6 @@
 const { randomUUID } = require('node:crypto');
 const { transact } = require('../middleware/idempotency');
+const { carrier } = require('../services/tracing');
 const { cents, decimal, available, validId } = require('../utils/money');
 const config = require('../config');
 
@@ -43,7 +44,7 @@ async function reserve(db, original, units, key, note, immediate = false) {
     return { id, originalPaymentId: original.payment_id, amount, currency: 'USD', status: 'settling' };
   }
   await db.query("INSERT INTO outbox_events(event_type,payload) VALUES ('refund',$1)",
-    [JSON.stringify({ paymentId: id })]);
+    [JSON.stringify({ paymentId: id, ...carrier() })]);
   return { id, amount, status: 'approved' };
 }
 

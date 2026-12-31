@@ -1,6 +1,7 @@
 const { createHash } = require('node:crypto');
 const { Counter, Gauge } = require('prom-client');
 const { getClient } = require('../config/database');
+const tracing = require('../services/tracing');
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
@@ -40,7 +41,8 @@ async function transact(req, res, next, operation, work, resourceId) {
     if (attempt) {
       coalesced.inc();
     } else {
-      attempt = execute(raw, key, hash, work).finally(() => pending.delete(match));
+      attempt = tracing.run('accept.'+operation, null, () => execute(raw, key, hash, work))
+        .finally(() => pending.delete(match));
       pending.set(match, attempt);
     }
     const { status, body } = await attempt;

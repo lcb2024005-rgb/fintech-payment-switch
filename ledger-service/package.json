@@ -10,13 +10,18 @@
     "lint": "eslint src/ tests/ --ext .js --max-warnings 0"
   },
   "dependencies": {
+    "@opentelemetry/api": "1.10.0",
+    "@opentelemetry/core": "3.2.0",
+    "@opentelemetry/exporter-trace-otlp-http": "0.303.0",
+    "@opentelemetry/resources": "3.2.0",
+    "@opentelemetry/sdk-trace": "3.2.0",
     "express": "^4.21.0",
     "ioredis": "^5.4.1",
     "pg": "^8.13.0",
     "winston": "^3.14.0"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.15.0"
   },
   "license": "MIT",
   "devDependencies": {

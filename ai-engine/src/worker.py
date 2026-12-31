@@ -19,6 +19,7 @@ from .services.db import close_pool as close_db_pool
 from .services.db import init_pool as init_db_pool
 from .services.db import pending_payment, update_transaction_status
 from .services.scorer import score_transaction
+from .tracing import decision_span, mark_failure
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +159,10 @@ class FraudStreamWorker:
 
     async def _process_message(self, message_id: str, fields: dict):
         """Score using the database snapshot. Broker failures are separate from scoring."""
+        with decision_span(fields.get("traceparent")):
+            await self._handle_delivery(message_id, fields)
+
+    async def _handle_delivery(self, message_id: str, fields: dict):
         payment_id = ""
         block_ip = None
         stage = "invalid_payment_id"
@@ -176,6 +181,7 @@ class FraudStreamWorker:
                     block_ip = transaction.ip
         except Exception:
             # Exception text can contain payment data or database connection details.
+            mark_failure()
             failure = stage
         else:
             failure = ""

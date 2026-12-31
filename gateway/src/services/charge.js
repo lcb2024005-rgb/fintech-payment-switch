@@ -2,6 +2,7 @@ const config = require('../config');
 const { query, transaction } = require('../config/database');
 const { createPaymentIntent, retrievePaymentIntent } = require('./paymentService');
 const { cents } = require('../utils/money');
+const { carrier } = require('./tracing');
 
 function validIntent(id, intent) {
   return Boolean(intent?.id && intent.metadata?.internal_payment_id === id && !intent.livemode &&
@@ -30,9 +31,9 @@ async function saveOutcome(id, reference, state, amount, fromWebhook, execute) {
        RETURNING payment_id
      ), queued AS (
        INSERT INTO outbox_events(event_type,payload)
-       SELECT 'settlement',jsonb_build_object('paymentId',payment_id) FROM updated
+       SELECT 'settlement',jsonb_build_object('paymentId',payment_id) || $7::jsonb FROM updated
        WHERE $3::varchar='completed'
-     ) SELECT * FROM updated`, [id, reference, state, amount, fromWebhook, config.provider]);
+     ) SELECT * FROM updated`, [id, reference, state, amount, fromWebhook, config.provider, JSON.stringify(carrier())]);
   if (!result.rowCount && !fromWebhook) {
     const check = await execute('SELECT status FROM ledger_entries WHERE payment_id=$1', [id]);
     if (!['settled', 'completed', 'failed'].includes(check.rows[0]?.status)) {

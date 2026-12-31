@@ -266,6 +266,8 @@ test('HTTP → fraud worker → provider → ledger, with approved and blocked p
     await consumer.stop();
     await loop;
     await settlement.close();
+    await gateway('./src/services/tracing').shutdown();
+    await ledger('./src/tracing').shutdown();
     await redis.del(process.env.FRAUD_STREAM_NAME,process.env.LEDGER_STREAM_NAME,process.env.DLQ_STREAM_NAME,
       process.env.FRAUD_STREAM_NAME+':heartbeat',process.env.LEDGER_STREAM_NAME+':heartbeat');
     redis.disconnect();

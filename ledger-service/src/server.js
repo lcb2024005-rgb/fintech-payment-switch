@@ -57,6 +57,7 @@ const shutdown = async (signal) => {
     try {
       await consumer.stop();
       await settlement.close();
+      await require('./tracing').shutdown();
       logger.info('Graceful shutdown complete');
       process.exit(0);
     } catch (err) {

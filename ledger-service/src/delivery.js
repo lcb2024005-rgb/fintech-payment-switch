@@ -1,5 +1,6 @@
 const settlement = require('./settlement');
 const logger = require('./logger');
+const tracing = require('./tracing');
 
 // The stream has one consumer group. Check the owner and finish the handoff
 // in one Redis operation so a late worker cannot remove a reclaimed entry.
@@ -18,14 +19,15 @@ const finalize = `
 `;
 
 async function handleDelivery(redis, { name, consumerGroup, consumerName }, [messageId, fields]) {
-  // Only the identifier is a valid hint. Ignore all other stream fields.
-  let paymentId;
+  // Only the payment ID reaches settlement. Trace context is diagnostic.
+  let paymentId, traceparent;
   for (let i = 0; i < fields.length; i += 2) {
     if (fields[i] === 'payment_id') paymentId = fields[i + 1];
+    if (fields[i] === 'traceparent') traceparent = fields[i + 1];
   }
 
   const valid = settlement.isPaymentId(paymentId);
-  if (valid && !await settlement.settle({ payment_id: paymentId })) {
+  if (valid && !await tracing.settle(traceparent, () => settlement.settle({ payment_id: paymentId }))) {
     logger.warn('Settlement failed, retaining for recovery', { messageId });
     return;
   }

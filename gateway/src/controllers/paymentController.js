@@ -2,6 +2,7 @@ const { randomUUID } = require('node:crypto');
 const config = require('../config');
 const { query } = require('../config/database');
 const { transact } = require('../middleware/idempotency');
+const { carrier } = require('../services/tracing');
 const { validId, cents, decimal, available } = require('../utils/money');
 
 function createPayment(req, res, next) {
@@ -39,7 +40,7 @@ function createPayment(req, res, next) {
         JSON.stringify({ flow: 'v2', provider: config.provider })]);
     await client.query(
       "INSERT INTO outbox_events(event_type,payload) VALUES ('fraud_check',$1)",
-      [JSON.stringify({ paymentId: id })]);
+      [JSON.stringify({ paymentId: id, ...carrier() })]);
     return { status: 201, body: {
       message: 'Payment accepted for review',
       payment: { id, senderId, recipientId, amount: units / 100, currency: 'USD',

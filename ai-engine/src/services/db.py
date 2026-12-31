@@ -11,6 +11,7 @@ from typing import Optional
 from psycopg_pool import AsyncConnectionPool
 
 from ..config import settings
+from ..tracing import current_parent
 
 logger = logging.getLogger(__name__)
 
@@ -124,8 +125,9 @@ async def update_transaction_status(payment_id: str, status: str, fraud_score: f
         if status == "approved":
             await conn.execute(
                 """INSERT INTO outbox_events(event_type,payload)
-                   VALUES ('charge', jsonb_build_object('paymentId', %s::text))""",
-                (payment_id,))
+                   VALUES ('charge', jsonb_strip_nulls(jsonb_build_object(
+                     'paymentId', %s::text, 'traceparent', %s::text)))""",
+                (payment_id, current_parent()))
     return status
 
 

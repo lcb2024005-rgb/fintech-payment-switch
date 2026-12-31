@@ -1,6 +1,7 @@
 const { query } = require('../config/database');
 const config = require('../config');
 const logger = require('../utils/logger');
+const tracing = require('./tracing');
 
 const streams = {
   fraud_check: { name: config.fraudStream.name, expected: 'pending' },
@@ -45,13 +46,16 @@ async function deliver(row) {
            AND metadata->>'flow'='v2'`, [paymentId, stream.expected]);
       if (pending.rowCount) {
         const { redis } = require('../config/redis');
-        await redis.xadd(stream.name, '*', 'payment_id', paymentId);
+        const { traceparent } = tracing.carrier();
+        await redis.xadd(stream.name, '*', 'payment_id', paymentId,
+          ...(traceparent ? ['traceparent', traceparent] : []));
         // Verify durable progress later. A Redis restart cannot strand a payment.
         status = 'pending';
         delay = 300;
       }
     }
   } catch (err) {
+    tracing.failed();
     status = 'pending';
     delay = Math.min(300, 2 ** Math.min(row.attempts, 9));
     logger.warn('Delivery deferred', { paymentId, event: row.event_type, error: err.message });
@@ -77,7 +81,10 @@ async function processBatch(lane = 'all') {
        RETURNING e.*, e.created_at < NOW()-INTERVAL '23 hours' AS expired`, [size]);
   const loop = loops.get(lane);
   if (loop) loop.lastPoll = Date.now();
-  const outcomes = await Promise.allSettled(rows.map(deliver));
+  const outcomes = await Promise.allSettled(rows.map(row => {
+    const type = ['charge','refund','settlement','fraud_check'].includes(row.event_type) ? row.event_type : 'unknown';
+    return tracing.run('dispatch.'+type, row.payload?.traceparent, () => deliver(row));
+  }));
   const failed = outcomes.find(result => result.status === 'rejected');
   if (failed) throw failed.reason;
   return rows.length;

@@ -192,7 +192,7 @@ jobs:
           TEST_REDIS_URL: redis://localhost:6379
         run: |
           npm --prefix gateway run test:pipeline
-          TEST_PROVIDER=simulated npm --prefix gateway run test:pipeline
+            python tests/integration/trace_pipeline.py
 
       - name: Exercise merchant, payer and operator flows in Chrome
         env:

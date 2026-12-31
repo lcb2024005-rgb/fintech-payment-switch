@@ -2,6 +2,7 @@ const { query } = require('../config/database');
 const config = require('../config');
 const stripe = require('../config/stripe');
 const { cents } = require('../utils/money');
+const { carrier } = require('./tracing');
 
 // A definite decline releases the reservation. A timeout, mismatched response
 // or unknown status must leave it in place until the provider is reconciled.
@@ -52,8 +53,8 @@ async function recordRefund(id, result, execute) {
        UPDATE payment_disputes SET status='open',decided_by=NULL,decided_at=NULL,decision_note=NULL,refund_id=NULL
        FROM changed WHERE refund_id=changed.payment_id AND $3='failed'
      ) INSERT INTO outbox_events(event_type,payload)
-       SELECT 'settlement',jsonb_build_object('paymentId',payment_id) FROM changed WHERE $3='completed'`,
-    [id, result.id, status]);
+       SELECT 'settlement',jsonb_build_object('paymentId',payment_id) || $4::jsonb FROM changed WHERE $3='completed'`,
+    [id, result.id, status, JSON.stringify(carrier())]);
   return status;
 }
 module.exports = { processRefund, validRefund, recordRefund };

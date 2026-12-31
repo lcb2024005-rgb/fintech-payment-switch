@@ -24,6 +24,7 @@ async function shutdown() {
   timeout.unref();
   try {
     await dispatcher.stop();
+    await require('./services/tracing').shutdown();
     await pool.end();
     redis?.disconnect();
   } catch (err) {
