@@ -32,7 +32,10 @@ for (const {name,image,port,lane,scale} of workers) {
   if (lane !== 'charges') {
     environment.push(redisAuth,env('REDIS_URL','redis://:$(CACHE_PASSWORD)@switch-cache:6379'));
   }
-  if (name === 'gateway') environment.push(env('DISPATCH_MODE','external'),secret('JWT_SECRET','switch-runtime','jwt'));
+  if (name === 'gateway') {
+    environment.push(env('DISPATCH_MODE','external'),secret('JWT_SECRET','switch-runtime','jwt'));
+    if (process.env.SWITCH_PUBLIC_HOST) environment.push(env('PUBLIC_SANDBOX','true'));
+  }
   if (lane) environment.push(env('DISPATCH_LANE',lane),env('WORKER_PROBE_PORT',String(port)),env('WORKER_PROBE_HOST','0.0.0.0'));
   if (traceEndpoint) environment.push(env('OTEL_EXPORTER_OTLP_TRACES_ENDPOINT',traceEndpoint),env('OTEL_SERVICE_NAME',name));
   const container = {

@@ -88,10 +88,17 @@ async function run() {
     await sleep(500);
   }
   const drainSeconds = (performance.now()-start)/1000;
+  // Use one database clock. Each stage includes the wait for its outbox and workers.
   const { rows } = await pool.query(`SELECT s.*,
-    1000*extract(epoch FROM (b.recorded_at-a.recorded_at))::float8 AS ms
-    FROM settlements s JOIN payment_events a ON s.payment_id=a.payment_id AND a.status='pending'
-    JOIN payment_events b ON s.payment_id=b.payment_id AND b.status='settled'`);
+    1000*extract(epoch FROM (approved.recorded_at-started.recorded_at))::float8 AS fraud,
+    1000*extract(epoch FROM (charged.recorded_at-approved.recorded_at))::float8 AS provider,
+    1000*extract(epoch FROM (posted.recorded_at-charged.recorded_at))::float8 AS ledger,
+    1000*extract(epoch FROM (posted.recorded_at-started.recorded_at))::float8 AS ms
+    FROM settlements s
+    JOIN payment_events started ON s.payment_id=started.payment_id AND started.status='pending'
+    JOIN payment_events approved ON s.payment_id=approved.payment_id AND approved.status='approved'
+    JOIN payment_events charged ON s.payment_id=charged.payment_id AND charged.status='completed'
+    JOIN payment_events posted ON s.payment_id=posted.payment_id AND posted.status='settled'`);
   assert.equal(rows.length,total);
   for (const row of rows) {
     assert.deepEqual(accepted.get(row.payment_id),{sender:row.sender_id,recipientId:row.recipient_id});
@@ -103,7 +110,9 @@ async function run() {
   assert.equal((await pool.query(`SELECT 1 FROM wallets
     WHERE balance<>CASE WHEN user_id=ANY($1::uuid[]) THEN 0 ELSE $2::numeric END`,[senders,funding])).rowCount,0);
   const digest = await receipts();
-  console.log(JSON.stringify({clients,perClient,settled:total,retries:clients,issues:0,
+  const stagesMs = Object.fromEntries(['fraud','provider','ledger'].map(stage=>
+    [stage,stats(rows.map(row=>row[stage]))]));
+  console.log(JSON.stringify({clients,perClient,settled:total,retries:clients,issues:0,stagesMs,
     acceptanceMs:stats(http),settlementMs:stats(rows.map(r=>r.ms)),
     acceptanceSeconds:+acceptSeconds.toFixed(3),throughSettlementSeconds:+drainSeconds.toFixed(3),
     acceptedPerSecond:+(total/acceptSeconds).toFixed(2),digest}));

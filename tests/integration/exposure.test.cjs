@@ -30,7 +30,9 @@ test('the smoke test rejects credential-bearing origins and remote plaintext HTT
 });
 
 test('the default simulated cluster keeps internal services private and never mounts a Stripe key', () => {
-  const {items} = JSON.parse(execFileSync(process.execPath,['infra/k8s/render.cjs']));
+  const {items} = JSON.parse(execFileSync(process.execPath,['infra/k8s/render.cjs'],{
+    env:{...process.env,SWITCH_PUBLIC_HOST:''},
+  }));
   assert.deepEqual(items.filter(i=>i.kind==='Service').map(i=>i.metadata.name),['gateway','switch-cache']);
   assert.equal(items.filter(i=>i.kind==='Ingress').length,0);
   for (const item of items.filter(i=>i.kind==='Deployment')) {
@@ -40,5 +42,17 @@ test('the default simulated cluster keeps internal services private and never mo
     assert.equal(env.find(e=>e.name==='PAYMENT_PROVIDER').value,'simulated');
     assert.equal(env.some(e=>e.name.startsWith('STRIPE')),false);
     assert.equal(env.some(e=>e.name==='JWT_SECRET'),item.metadata.name==='gateway');
+    assert.equal(env.some(e=>e.name==='PUBLIC_SANDBOX'),false);
   }
+});
+
+test('a public host enables guest restrictions only on the gateway before exposing it', () => {
+  const {items} = JSON.parse(execFileSync(process.execPath,['infra/k8s/render.cjs'],{
+    env:{...process.env,SWITCH_PUBLIC_HOST:'demo.example.org'},
+  }));
+  const flags = items.filter(i=>i.kind==='Deployment').flatMap(i=>
+    i.spec.template.spec.containers[0].env.filter(e=>e.name==='PUBLIC_SANDBOX')
+      .map(e=>[i.metadata.name,e.value]));
+  assert.deepEqual(flags,[['gateway','true']]);
+  assert.equal(items.some(i=>i.kind==='Ingress'),false);
 });
