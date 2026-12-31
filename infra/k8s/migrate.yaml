@@ -1,0 +1,37 @@
+# Bootstrap only, before any writers. Existing databases follow docs/recovery.md.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: bootstrap-switch-v4
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 180
+  template:
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      containers:
+        - name: schema
+          image: postgres:17-alpine
+          command: [psql, -X, -v, ON_ERROR_STOP=1, -f, /sql/init.sql, -f, /sql/003_operations.sql, -f, /sql/004_recovery.sql]
+          env:
+            - name: PGHOST
+              value: switch-db-rw
+            - name: PGDATABASE
+              value: payments
+            - name: PGUSER
+              value: payments
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: {name: switch-db-app, key: password}
+          securityContext:
+            runAsUser: 10001
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: sql, mountPath: /sql, readOnly: true}
+      volumes:
+        - name: sql
+          configMap:
+            name: bootstrap-sql

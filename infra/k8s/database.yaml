@@ -1,0 +1,27 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: switch-db
+spec:
+  instances: 3
+  bootstrap:
+    initdb:
+      database: payments
+      owner: payments
+  storage:
+    size: 2Gi
+  affinity:
+    enablePodAntiAffinity: true
+    podAntiAffinityType: required
+    topologyKey: kubernetes.io/hostname
+  postgresql:
+    synchronous:
+      method: any
+      number: 1
+      dataDurability: required
+    parameters:
+      max_connections: "160"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
