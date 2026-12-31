@@ -1,8 +1,7 @@
 # =============================================================================
 # Prometheus Scrape Configuration
 # =============================================================================
-# Scrapes metrics from the Node.js gateway and Python AI engine
-# at 15-second intervals.
+# Scrapes the gateway, dispatch replicas and AI engine every 15 seconds.
 # =============================================================================
 
 global:
@@ -27,6 +26,21 @@ scrape_configs:
         labels:
           service: "api-gateway"
           language: "nodejs"
+
+  # A single load-balanced service address could hide a wedged replica.
+  - job_name: "charge-worker"
+    dns_sd_configs:
+      - names: ["charge-worker"]
+        type: A
+        port: 3010
+        refresh_interval: 15s
+
+  - job_name: "stream-publisher"
+    dns_sd_configs:
+      - names: ["stream-publisher"]
+        type: A
+        port: 3010
+        refresh_interval: 15s
 
   # Python AI Fraud Detection Engine
   - job_name: "ai-engine"

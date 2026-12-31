@@ -26,6 +26,8 @@ x-dispatch-environment: &dispatch-environment
   DATABASE_URL: ${DATABASE_URL:-postgresql://gateway_user:gateway_secret_password@postgres:5432/payments_db}
   DB_POOL_SIZE: "6"
   LOG_LEVEL: ${LOG_LEVEL:-info}
+  # Internal scrape target only. Do not publish the probe port on the host.
+  WORKER_PROBE_HOST: "0.0.0.0"
   WORKER_PROBE_PORT: "3010"
 
 services:

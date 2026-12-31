@@ -172,6 +172,8 @@ Prometheus evaluates the [alert rules](../infra/monitoring/payment-alerts.yml) a
 
 | Signal | First action |
 | --- | --- |
+| `PaymentDispatcherUnavailable` | Check [dispatcher readiness](operations.md#dispatcher-readiness) and discovery. No ready replica remains for this job. |
+| `PaymentDispatcherReplicaUnhealthy` | Inspect the named replica's last poll and dependency health. Another replica is still ready. |
 | `PaymentDispatchDelayed` | Check the [dispatch lane](operations.md#dispatch-lag) in the alert. Inspect the corresponding worker, leases and database connections. |
 | `PaymentWorkerDown` | Check fraud and ledger heartbeats, Redis connectivity and worker logs. |
 | `PaymentStalled` | Run reconciliation, inspect the last event and check the corresponding consumer group. |

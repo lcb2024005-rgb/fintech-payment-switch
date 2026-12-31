@@ -60,6 +60,7 @@ The Operations tab refreshes every 15 seconds while visible. [Prometheus alerts]
 | Condition | Response |
 | --- | --- |
 | Worker heartbeat missing for 45 seconds | Inspect the indicated consumer and Redis. A busy HTTP server alone cannot set a heartbeat. A healthy replica covers its stream. Prometheus fires after a further minute. |
+| Dispatcher unavailable for 30 seconds | Check [individual dispatch replicas](#dispatcher-readiness) in Prometheus, including when the queue is idle. |
 | Transfer or refund outstanding over 15 minutes | Check the stalled queue, provider and outbox. Compare the existing provider reference before taking action. |
 | Dispatch over 60 seconds late for two minutes | Check the [dispatch lane](#dispatch-lag) in the alert and inspect the affected worker. |
 | Quarantined jobs or dead letters | Inspect durable evidence and resolve the cause before any replay. Recording a review leaves the alert active. |
@@ -92,6 +93,18 @@ The empty provider queue still had obsolete index entries to visit after the bul
 To repeat the workload, use a fresh disposable schema through migration 004 with workers stopped. Generate rows numbered 1 to 100,000, using a refund for every fifth row and a settlement for the rest. Set the first 90,000 to processed and the remainder to pending. Use empty JSON payloads and set each due time to `now() - (n % 1000) * interval '1 second'`. Analyze the table before the first two plans. For the third, run `VACUUM (ANALYZE, INDEX_CLEANUP ON) outbox_events` on the disposable table.
 
 </details>
+
+## Dispatcher readiness
+
+A charge can stall while its three-minute lease keeps it out of the overdue queue. Each dispatcher serves `/health` and `/metrics` from the same readiness check. A worker must have polled PostgreSQL successfully in the last 120 seconds. Stream publishers must also have a ready Redis connection. A long provider call can therefore make the worker unready before another replica can claim its job. The original lease and retry key remain in force.
+
+Compose keeps port 3010 inside the container network. Prometheus refreshes DNS records for `charge-worker` and `stream-publisher` every 15 seconds to scrape each address. Outside Compose the probe defaults to loopback when `WORKER_PROBE_PORT` is set. Adapt the scrape targets and alerts for installations that run only embedded dispatch.
+
+1. Check [Prometheus targets](http://127.0.0.1:9090/targets) for the job and instance. A failed scrape points to the process or network. A successful scrape with `payment_dispatcher_ready` at zero points to a stale poll or disconnected Redis. A missing gauge also counts as unavailable.
+2. `PaymentDispatcherReplicaUnhealthy` warns when a replica is unavailable for 30 seconds while another in the same job is ready. Inspect that instance's logs, database pool and dependency timeouts.
+3. `PaymentDispatcherUnavailable` fires after 30 seconds with no ready replica, including when discovery returns no targets. Check `docker compose ps`, worker logs and DNS. Restore capacity and verify that `payment_dispatcher_available` returns to one. Let the worker retry a leased charge with its original key.
+
+Scaling down removes a target from discovery. The rules cannot detect a missing replica count while a healthy replica remains. A ready poll loop also cannot prove a provider accepted a payment. Check dispatch lag and reconciliation separately.
 
 ## Fraud delivery recovery
 

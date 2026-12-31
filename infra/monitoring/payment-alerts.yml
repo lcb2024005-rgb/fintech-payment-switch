@@ -17,6 +17,30 @@ groups:
         annotations:
           summary: Payments or refunds outstanding for over 15 minutes
           description: Inspect the stalled queue and provider evidence before retrying.
+      # A successful scrape with a missing gauge also counts as unavailable.
+      - record: payment_dispatcher_available
+        expr: |
+          up{job=~"charge-worker|stream-publisher"} * on (job, instance) payment_dispatcher_ready
+          or 0 * up{job=~"charge-worker|stream-publisher"}
+      - alert: PaymentDispatcherUnavailable
+        expr: |
+          max by (job) (payment_dispatcher_available) == 0
+          or absent(payment_dispatcher_available{job="charge-worker"})
+          or absent(payment_dispatcher_available{job="stream-publisher"})
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: 'No ready {{ $labels.job }} replica'
+      - alert: PaymentDispatcherReplicaUnhealthy
+        expr: |
+          payment_dispatcher_available == 0
+          and on (job) (max by (job) (payment_dispatcher_available) == 1)
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.job }} replica {{ $labels.instance }} is unavailable'
       - alert: PaymentDispatchDelayed
         expr: payment_outbox_lane_oldest_due_seconds > 60
         for: 2m

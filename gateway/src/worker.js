@@ -1,5 +1,5 @@
-// Use the gateway image as an independent worker with an optional local probe.
-const http = require('node:http');
+// Workers expose a loopback probe unless explicitly configured for network scrapes.
+const workerProbe = require('./services/workerProbe');
 const mode = process.env.DISPATCH_LANE || 'all';
 require('./config').validateWorker(mode);
 const dispatcher = require('./services/outboxDispatcher');
@@ -10,11 +10,10 @@ const logger = require('./utils/logger');
 dispatcher.start(mode);
 logger.info('Dispatcher started', { mode });
 
-const probe = http.createServer((req, res) => {
-  const ok = dispatcher.healthy() && (!redis || redis.status === 'ready');
-  res.writeHead(req.url !== '/health' ? 404 : ok ? 200 : 503).end();
-});
-if (process.env.WORKER_PROBE_PORT) probe.listen(Number(process.env.WORKER_PROBE_PORT), '127.0.0.1');
+const probe = workerProbe(dispatcher, redis);
+if (process.env.WORKER_PROBE_PORT) {
+  probe.listen(Number(process.env.WORKER_PROBE_PORT), process.env.WORKER_PROBE_HOST || '127.0.0.1');
+}
 
 let draining = false;
 async function shutdown() {

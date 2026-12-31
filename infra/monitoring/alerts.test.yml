@@ -87,3 +87,61 @@ tests:
       - eval_time: 5m
         alertname: PaymentDispatchDelayed
         exp_alerts: []
+  # A provider stall with no overdue jobs, a second replica losing its
+  # scrape, then recovery. An empty outbox must not hide a dead worker.
+  - interval: 15s
+    input_series:
+      - series: 'payment_outbox_lane_oldest_due_seconds{lane="charges"}'
+        values: '0+0x7'
+      - series: 'up{job="charge-worker",instance="a:3010"}'
+        values: '1+0x7'
+      - series: 'payment_dispatcher_ready{job="charge-worker",instance="a:3010"}'
+        values: '1 0 0 0 0 0 0 1'
+      - series: 'up{job="charge-worker",instance="b:3010"}'
+        values: '1 1 1 1 0 0 0 1'
+      - series: 'payment_dispatcher_ready{job="charge-worker",instance="b:3010"}'
+        values: '1 1 1 1 stale _ _ 1'
+      - series: 'up{job="stream-publisher",instance="c:3010"}'
+        values: '1+0x7'
+      - series: 'payment_dispatcher_ready{job="stream-publisher",instance="c:3010"}'
+        values: '1+0x7'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: PaymentDispatcherReplicaUnhealthy
+        exp_alerts: []
+      - eval_time: 45s
+        alertname: PaymentDispatcherReplicaUnhealthy
+        exp_alerts:
+          - exp_labels: {job: charge-worker, instance: "a:3010", severity: warning}
+            exp_annotations:
+              summary: charge-worker replica a:3010 is unavailable
+      - eval_time: 45s
+        alertname: PaymentDispatcherUnavailable
+        exp_alerts: []
+      - eval_time: 90s
+        alertname: PaymentDispatcherReplicaUnhealthy
+        exp_alerts: []
+      - eval_time: 90s
+        alertname: PaymentDispatcherUnavailable
+        exp_alerts:
+          - exp_labels: {job: charge-worker, severity: critical}
+            exp_annotations:
+              summary: No ready charge-worker replica
+      - eval_time: 105s
+        alertname: PaymentDispatcherUnavailable
+        exp_alerts: []
+  # A successful scrape missing the gauge and a service with no DNS targets.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="stream-publisher",instance="c:3010"}'
+        values: '1+0x3'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: PaymentDispatcherUnavailable
+        exp_alerts:
+          - exp_labels: {job: charge-worker, severity: critical}
+            exp_annotations:
+              summary: No ready charge-worker replica
+          - exp_labels: {job: stream-publisher, severity: critical}
+            exp_annotations:
+              summary: No ready stream-publisher replica
