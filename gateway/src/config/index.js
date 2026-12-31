@@ -7,6 +7,7 @@
 const config = {
   // ── General ────────────────────────────────────────────────────────────
   env: process.env.NODE_ENV || 'development',
+  publicSandbox: process.env.PUBLIC_SANDBOX === 'true',
   port: parseInt(process.env.PORT, 10) || 3000,
   logLevel: process.env.LOG_LEVEL || 'info',
 
@@ -67,6 +68,11 @@ config.validateWorker = lane => {
 };
 
 config.validateHttp = () => {
+  if (config.publicSandbox && (config.provider !== 'simulated' || config.env !== 'test' ||
+      process.env.STRIPE_SECRET_KEY || process.env.STRIPE_WEBHOOK_SECRET || !process.env.JWT_SECRET ||
+      config.jwt.secret.length < 32 || /change-me|change-in-production/i.test(config.jwt.secret))) {
+    throw Error('Public sandbox requires test mode, a private JWT secret, simulated payments and no Stripe secrets');
+  }
   if (!['embedded','external'].includes(process.env.DISPATCH_MODE || 'embedded')) {
     throw new Error('DISPATCH_MODE must be embedded or external');
   }

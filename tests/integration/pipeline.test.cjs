@@ -245,6 +245,17 @@ test('HTTP → fraud worker → provider → ledger, with approved and blocked p
     const { reconcile } = require('../../scripts/reconcile_ledger');
     assert.deepEqual(await reconcile(pool),[]);
     if (simulated) {
+      await t.test('public sandbox routes register two wallets and settle a replayed payment', async () => {
+        const { check } = require('./public-smoke.cjs');
+        const server = app.listen(0, '127.0.0.1');
+        try {
+          await once(server,'listening');
+          await check('http://127.0.0.1:'+server.address().port);
+          assert.deepEqual(await reconcile(pool),[]);
+        } finally {
+          server.close();
+        }
+      });
       await t.test('shared and independent wallets settle every funded request under contention', async t => {
         const { measureContention } = require('../load/wallet_contention.cjs');
         const sign = id => gateway('jsonwebtoken').sign({id},process.env.JWT_SECRET);
@@ -254,6 +265,29 @@ test('HTTP → fraud worker → provider → ledger, with approved and blocked p
         assert.deepEqual(await reconcile(pool),[]);
         for (const result of results) t.diagnostic('wallet load '+JSON.stringify(result));
       });
+      if (process.env.TEST_TRACE_PORT) {
+        await t.test('every posted payment has a connected six-span trace', async t => {
+          const { rows } = await pool.query(`SELECT e.payload->>'traceparent' AS parent
+            FROM ledger_entries p
+            LEFT JOIN outbox_events e ON e.event_type='fraud_check' AND e.payload->>'paymentId'=p.payment_id::text
+            WHERE p.type='payment' AND p.status='settled'`);
+          const expected = new Set(rows.map(row => row.parent?.split('-')[1]));
+          assert.ok(rows.length > 100 && !expected.has(undefined));
+          assert.equal(expected.size,rows.length);
+          // Wait for batched exports before terminating the subprocesses.
+          const port = Number(process.env.TEST_TRACE_PORT);
+          let missing;
+          for (let i=0;i<50;i++) {
+            const response = await fetch('http://127.0.0.1:'+port+'/verified',{signal:AbortSignal.timeout(2000)});
+            const complete = new Set(await response.json());
+            missing = [...expected].filter(id=>!complete.has(id)).length;
+            if (!missing) break;
+            await sleep(200);
+          }
+          assert.equal(missing,0,'Some settled payments have incomplete traces');
+          t.diagnostic('Verified all '+expected.size+' settled payment traces');
+        });
+      }
     }
   } finally {
     await Promise.all(dispatchers.map(async d => {

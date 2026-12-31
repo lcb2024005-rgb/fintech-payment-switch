@@ -5,6 +5,7 @@
 // =============================================================================
 
 require('./config').validateHttp();
+const { publicSandbox } = require('./config');
 const express = require('express');
 const path = require('node:path');
 const cors = require('cors');
@@ -61,6 +62,15 @@ app.use((req, res, next) => {
   next();
 });
 
+if (publicSandbox) {
+  // Only the customer-facing simulator is available on a public trial domain.
+  app.use(['/metrics','/api/v1/admin','/api/v1/reviews','/api/v1/webhooks'],
+    (req,res) => res.sendStatus(404));
+  const { rateLimiter } = require('./middleware/rateLimiter');
+  const writes = rateLimiter({keyPrefix:'sandbox-writes',maxRequests:80,windowMs:60000});
+  app.use('/api/v1', (req,res,next) => req.method === 'POST' ? writes(req,res,next) : next());
+}
+
 // 4. IP Blocker — never block signed callbacks or health probes
 app.use('/api/v1/auth', ipBlocker);
 app.use('/api/v1/payments', ipBlocker);
@@ -70,7 +80,7 @@ app.use('/api/v1/admin', ipBlocker);
 
 // 5. HTTP request logging
 app.use(morgan('combined', {
-  skip: (req) => req.path === '/health' || req.path === '/metrics',
+  skip: (req) => publicSandbox || req.path === '/health' || req.path === '/metrics',
 }));
 
 // 6. Payload size enforcement (10KB max) — secondary defense.
@@ -100,6 +110,11 @@ app.use((req, res, next) => {
 app.use('/', healthRoutes);
 
 // The wallet uses same-origin API requests and locally hosted assets only.
+if (publicSandbox) {
+  const page = require('node:fs').readFileSync(path.join(__dirname,'../public/index.html'),'utf8')
+    .replace('</head>', '<meta name="switch-sandbox"></head>');
+  app.get(['/','/index.html'], (req,res) => res.type('html').send(page));
+}
 app.use(express.static(path.join(__dirname, '../public'), { cacheControl: false }));
 
 // Webhook routes (raw body parser, no standard JSON parsing)

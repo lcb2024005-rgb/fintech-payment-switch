@@ -1,0 +1,52 @@
+name: Stripe sandbox verification
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: stripe-sandbox
+  cancel-in-progress: false
+jobs:
+  test:
+    # Never supply a provider key to pull request code.
+    if: github.ref == 'refs/heads/main'
+    environment: stripe-sandbox
+    timeout-minutes: 12
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: isolated-test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install locked dependencies
+        run: |
+          npm ci --ignore-scripts --prefix gateway
+          npm ci --ignore-scripts --prefix ledger-service
+      - name: Verify real Stripe test objects and reconcile
+        env:
+          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_TEST_SECRET_KEY }}
+          TEST_DATABASE_URL: postgresql://postgres:isolated-test@127.0.0.1:5432/postgres
+          REPORT: ${{ runner.temp }}/stripe-sandbox.md
+        run: |
+          set -euo pipefail
+          if [[ ! "$STRIPE_SECRET_KEY" =~ ^sk_test_[a-zA-Z0-9]{20,}$ ]]; then
+            echo "::error::Configure a Stripe test key in the stripe-sandbox environment."
+            exit 1
+          fi
+          if ! node tests/stripe/test_mode.cjs > "$RUNNER_TEMP/stripe-private.log" 2>&1; then
+            echo "::error::Sandbox verification failed. Reproduce locally for private diagnostics."
+            exit 1
+          fi
+          test -s "$REPORT"
+          cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"

@@ -59,6 +59,11 @@ jobs:
           docker run --rm -v "$PWD:/rules:ro" -w /rules --entrypoint /bin/promtool prom/prometheus:v3.1.0 check config prometheus.yml
           docker run --rm -v "$PWD:/rules:ro" -w /rules --entrypoint /bin/promtool prom/prometheus:v3.1.0 test rules alerts.test.yml
 
+      - name: Check sandbox exposure and optional tracing
+        run: |
+          node --test tests/integration/exposure.test.cjs
+          docker compose -f docker-compose.yml -f compose.tracing.yml config --quiet
+
       # Python linting
       - name: Setup Python
         uses: actions/setup-python@v5

@@ -245,6 +245,9 @@ main.wrap { padding:38px 0 56px }
 .login h1 { margin:32px 0 4px; font-size:25px }
 .login p { text-align:center }
 .login .demo { margin-top:8px; width:100% }
+.login.sandbox p { text-align:left; line-height:1.6; margin:14px 0 24px }
+.login.sandbox small { display:block; color:#566580; line-height:1.5; margin-top:18px }
+.login.sandbox .error:empty { display:none }
 dialog {
   width:min(460px,94%);
   max-height:92dvh;

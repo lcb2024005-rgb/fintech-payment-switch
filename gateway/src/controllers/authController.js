@@ -29,6 +29,9 @@ async function register(req, res, next) {
   let client;
   try {
     const input = credentials(req.body);
+    if (config.publicSandbox && !/^[a-z0-9-]{8,40}@example\.test$/.test(input?.email || '')) {
+      return res.status(400).json({ error:'Use a disposable sandbox identity.' });
+    }
     if (!input || input.password.length < 8) {
       return res.status(400).json({ error: 'Provide an email and a password of 8 or more characters, up to 72 bytes' });
     }

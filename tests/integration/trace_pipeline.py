@@ -13,15 +13,28 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
 )
 
 spans = defaultdict(dict)
+lock = threading.Lock()
 
 
 def record(trace_id, span_id, parent, name, service):
-    spans[trace_id][span_id] = (parent, name, service)
+    with lock:
+        spans[trace_id][span_id] = (parent, name, service)
 
 
 class Sink(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+    def do_GET(self):
+        if self.path != "/verified":
+            return self.send_error(404)
+        with lock:
+            response = json.dumps(sorted(complete_traces())).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(response)))
+        self.end_headers()
+        self.wfile.write(response)
 
     def do_POST(self):
         if self.path != "/v1/traces":
@@ -65,6 +78,7 @@ class Sink(BaseHTTPRequestHandler):
 def main():
     with ThreadingHTTPServer(("127.0.0.1", 0), Sink) as server:
         env = dict(os.environ, PYTHON=sys.executable, TEST_PROVIDER="simulated",
+                   TEST_TRACE_PORT=str(server.server_port),
                    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=f"http://127.0.0.1:{server.server_port}/v1/traces")
         env.pop("OTEL_SERVICE_NAME", None)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -73,11 +87,15 @@ def main():
                            cwd=Path(__file__).resolve().parents[2], check=True, timeout=100)
         finally:
             server.shutdown()
+    print(f"Captured {len(spans)} traces with {len(complete_traces())} complete six-span payment chains")
+
+
+def complete_traces():
     expected = [("accept.payment", "gateway"), ("dispatch.fraud_check", "streams"),
                 ("fraud.decide", "ai-engine"), ("dispatch.charge", "charges"),
                 ("dispatch.settlement", "streams"), ("ledger.settle", "ledger-service")]
-    verified = 0
-    for events in spans.values():
+    verified = set()
+    for trace_id, events in spans.items():
         for span_id, (_, name, _) in events.items():
             if name != "ledger.settle":
                 continue
@@ -86,11 +104,8 @@ def main():
                 span_id, operation, service = events[span_id]
                 chain.append((operation, service))
             if list(reversed(chain)) == expected and not span_id:
-                verified += 1
-    print(f"Captured {len(spans)} traces with {verified} complete six-span payment chains")
-    if verified < 2:
-        seen = sorted({(name, service) for events in spans.values() for _, name, service in events.values()})
-        raise RuntimeError(f"Missing connected OTLP spans. Operations seen: {seen}")
+                verified.add(trace_id)
+    return verified
 
 
 if __name__ == "__main__":

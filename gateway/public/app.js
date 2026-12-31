@@ -5,6 +5,7 @@ const dialog = document.querySelector('#dialog');
 const toast = document.querySelector('#toast');
 // The hosted demo has no gateway behind it. scripts/build_demo.sh adds the marker.
 const standalone = location.protocol === 'file:' || !!document.querySelector('meta[name="switch-demo"]');
+const hosted = !!document.querySelector('meta[name="switch-sandbox"]');
 const pageSize = 12;
 let client, state, revision = 0, dialogVersion = 0, toastTimer, pollTimer, busy = false;
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
@@ -15,6 +16,38 @@ function notice(text) {
   toastTimer = setTimeout(() => { toast.textContent = ''; }, 3000);
 }
 
+function sandboxWelcome() {
+  app.innerHTML = `<main class="welcome"><div class="login sandbox panel">${brand}
+    <h1>Try a test payment</h1>
+    <p>You’ll get $100 in test funds and a sample recipient. Send a payment and follow it through fraud review and settlement.</p>
+    <button class="btn primary wide" id="open-sandbox">Open test wallet</button>
+    <p class="error" role="alert"></p>
+    <small>Simulated funds only. Refreshing ends your session. Don’t enter personal information.</small>
+  </div></main>`;
+  document.querySelector('#open-sandbox').onclick = async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    button.textContent = 'Preparing wallet…';
+    const create = name => Gateway.signIn('register',{
+      email:name+'-'+crypto.randomUUID().slice(0,12)+'@example.test',password:crypto.randomUUID()
+    });
+    let session;
+    try {
+      session = await create('guest');
+      const recipient = await create('sam');
+      session.contacts.set(recipient.user.id,'Sam Rivera');
+      await recipient.signOut();
+      await session.submit({body:{amount:'100.00'},key:crypto.randomUUID()});
+      start(session);
+    } catch (err) {
+      session?.signOut();
+      button.disabled = false;
+      button.textContent = 'Open test wallet';
+      app.querySelector('.error').textContent = err.message;
+    }
+  };
+}
+
 function account(login = true, error = '') {
   ++revision;
   client?.signOut();
@@ -22,6 +55,7 @@ function account(login = true, error = '') {
   clearTimeout(pollTimer);
   dialog.close();
   if (location.hash) history.replaceState(null, '', location.pathname);
+  if (hosted) return sandboxWelcome();
   app.innerHTML = `<main class="welcome"><div class="login panel">${brand}
     <h1>${login ? 'Sign in to your wallet' : 'Create your wallet'}</h1>
     <form id="auth">
@@ -392,5 +426,5 @@ dialog.addEventListener('click', e => {
   const r = dialog.getBoundingClientRect();
   if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) dialog.close();
 });
-if (standalone || location.hash === '#demo') start(new Demo());
+if (!hosted && (standalone || location.hash === '#demo')) start(new Demo());
 else account();
