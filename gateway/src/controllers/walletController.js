@@ -1,6 +1,7 @@
 const { randomUUID } = require('node:crypto');
 const { query } = require('../config/database');
 const { transact } = require('../middleware/idempotency');
+const { statementSql } = require('../services/statement');
 const { validId, cents, decimal, available } = require('../utils/money');
 const config = require('../config');
 
@@ -88,14 +89,7 @@ async function getStatement(req, res, next) {
     const owned = await query('SELECT 1 FROM wallets WHERE user_id=$1 AND (id=$2 OR user_id=$2)',
       [req.user.id, id]);
     if (!owned.rowCount) return res.status(404).json({ error: 'Wallet not found' });
-    // Keep the cursor comparison in PostgreSQL to preserve timestamp precision.
-    const { rows } = await query(
-      `SELECT a.payment_id AS "paymentId", p.type, a.amount, a.currency, a.posted_at AS "postedAt"
-       FROM account_postings a JOIN ledger_entries p USING(payment_id)
-       WHERE a.user_id=$1 AND ($2::uuid IS NULL OR (a.posted_at,a.payment_id) < (
-         SELECT posted_at,payment_id FROM account_postings WHERE user_id=$1 AND payment_id=$2
-       ))
-       ORDER BY a.posted_at DESC,a.payment_id DESC LIMIT $3`, [req.user.id, before, Number(limit)+1]);
+    const { rows } = await query(statementSql, [req.user.id, before, Number(limit)+1]);
     const more = rows.length > Number(limit);
     if (more) rows.pop();
     return res.json({ entries: rows, next: more ? rows.at(-1).paymentId : null });

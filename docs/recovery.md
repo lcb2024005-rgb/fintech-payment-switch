@@ -62,6 +62,25 @@ Wait-DemoSettlement $r.refund.id
 
 The `account_postings` view projects two signed legs per settlement. Every top-up debits a clearing account with a null user ID. The independent reconciler reads the original top-ups and settlements, checks wallet totals and validates refund direction, caps and reservations.
 
+## Wallet statement pagination
+
+Use the last response's `next` payment ID as `before` until `next` is null. Each page contains up to 100 entries. PostgreSQL compares the original timestamp at full precision, then the payment ID for ties. Legacy entries without a timestamp sort last and keep `postedAt: null`. A cursor belonging to another wallet returns an empty page. Newer postings do not shift the cursor. Pages are separate reads, so refresh the first page for new activity.
+
+The [statement query](../gateway/src/services/statement.js) reads outgoing settlements, incoming settlements and top-ups in index order. A page of 20 needs at most 21 candidates from each source, including the extra entry used to detect a next page. This bounds the final sort to 63 candidates. Migration 004 adds two settlement indexes and one partial top-up index. They use more storage and add work to writes. If the database already has an earlier version of migration 004, follow the [upgrade procedure](#upgrade) to install the indexes.
+
+### Reproduce the measurement
+
+Install the gateway dependencies and point `TEST_DATABASE_URL` at disposable PostgreSQL. Run `node tests/load/statement_plan.cjs`. It creates a private schema with 90,000 synthetic settlements and 10,000 top-ups for one wallet. It checks payment IDs, entry types and signed amounts on both pages, prints the execution plans' scan counts and drops the schema.
+
+These are shared buffer hits plus reads from local PostgreSQL 18.6 with the same fixture and 20-entry pages. The deep page uses a cursor after 90,000 entries.
+
+| Page | Before at `4028811` | With statement indexes and per-source limits |
+| --- | ---: | ---: |
+| First | 1,822 | 183 |
+| Deep | 649 | 195 |
+
+The original first page sorted 10,000 top-ups. With the new query each source returned 21 candidates on both pages. The counts describe this fixture and query plan. Cache state, data distribution and PostgreSQL version can change the results.
+
 ## Provider review
 
 The 23-hour limit is a local safeguard for Stripe test **creates**. The request key is `payment:<payment UUID>` or `refund:<refund UUID>`. A bound reference can be retrieved past that limit. An unknown outcome remains reserved. The failed job itself is the review case.

@@ -194,6 +194,7 @@ Compose publishes every port on `127.0.0.1` only. The Nginx file in `infra/nginx
 | Ledger unit tests (`node:test`) | `npm --prefix ledger-service test` | nothing |
 | Fraud engine tests (pytest) | `python -m pytest ai-engine/tests -q` | nothing |
 | PostgreSQL integration | `npm --prefix gateway run test:integration` | PostgreSQL |
+| [Wallet statement query plans](docs/recovery.md#wallet-statement-pagination) | `node tests/load/statement_plan.cjs` | Disposable PostgreSQL via `TEST_DATABASE_URL` |
 | End-to-end pipeline | `npm --prefix gateway run test:pipeline` | PostgreSQL, Redis 7, Python |
 
 The integration suite covers failure recovery, refund races, reviewer authorization, migration, contested funds and reconciliation. The pipeline test starts the Python worker, gateway HTTP app and ledger consumer against PostgreSQL and Redis. The Stripe call is stubbed. A second simulated run starts a publisher and two independent charge workers, settles a refund and verifies the hourly limit across concurrent transfers. The tests use randomly named schemas and streams in a disposable database.

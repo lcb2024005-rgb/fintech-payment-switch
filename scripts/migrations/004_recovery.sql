@@ -10,6 +10,15 @@ CREATE INDEX IF NOT EXISTS open_wallet_debits ON ledger_entries(sender_id) INCLU
   WHERE type IN ('payment','refund') AND metadata->>'flow'='v2'
     AND status IN ('pending','approved','processing','completed');
 
+-- Match the wallet statement's cursor order, including undated legacy rows.
+CREATE INDEX IF NOT EXISTS statement_sent
+  ON settlements(sender_id,COALESCE(settled_at,'-infinity'::timestamptz) DESC,payment_id DESC);
+CREATE INDEX IF NOT EXISTS statement_received
+  ON settlements(recipient_id,COALESCE(settled_at,'-infinity'::timestamptz) DESC,payment_id DESC);
+CREATE INDEX IF NOT EXISTS statement_funding
+  ON ledger_entries(recipient_id,COALESCE(created_at,'-infinity'::timestamptz) DESC,payment_id DESC)
+  WHERE type='topup' AND status='completed';
+
 -- Derive two immutable signed legs from each committed movement. The NULL
 -- user is the funding clearing account opposite each simulated credit.
 CREATE OR REPLACE VIEW account_postings AS

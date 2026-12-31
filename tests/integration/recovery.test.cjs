@@ -510,6 +510,32 @@ test('wallet statement shows only committed postings, newest first with a stable
   )).rows,[]);
 });
 
+test('statement cursors keep ties, microseconds and undated legacy credits across page boundaries', async () => {
+  const url = '/wallets/'+alice+'/statement';
+  const opening = (await get(alice,url)).body.entries[0].paymentId;
+  const ids = Array.from({length:6},() => randomUUID()).sort();
+  const times = ['2024-01-01 00:00:00.000124+00','2024-01-01 00:00:00.000123+00',
+    '2024-01-01 00:00:00.000123+00',null,null,null];
+  for (const [i,id] of ids.entries()) {
+    await pool.query(`INSERT INTO ledger_entries(payment_id,recipient_id,amount,type,status,created_at)
+      VALUES($1,$2,1,'topup','completed',$3)`,[id,i===5?bob:alice,times[i]]);
+  }
+  const entries = [];
+  let cursor;
+  for (let page=0;page<3;page++) {
+    const response = await get(alice,url+'?limit=2'+(cursor?'&before='+cursor:'')).expect(200);
+    entries.push(...response.body.entries);
+    cursor = response.body.next;
+    if (page<2) assert.equal(cursor,entries.at(-1).paymentId);
+  }
+  assert.equal(cursor,null);
+  assert.deepEqual(entries.map(e=>e.paymentId),[opening,ids[0],ids[2],ids[1],ids[4],ids[3]]);
+  assert.deepEqual(entries.slice(-2).map(e=>e.postedAt),[null,null]);
+  const tail = await get(alice,url+'?before='+ids[4]).expect(200);
+  assert.deepEqual(tail.body.entries.map(e=>e.paymentId),[ids[3]]);
+  assert.deepEqual((await get(alice,url+'?before='+ids[5])).body,{entries:[],next:null});
+});
+
 test('lost provider replies and erased stream deliveries conserve cents across replicas', {timeout:30000}, async () => {
   // 24 amounts from $0.50 to $0.73. Every third item declines, beginning at
   // $0.50. The independently calculated successful total is $9.92.
