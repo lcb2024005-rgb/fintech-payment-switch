@@ -2,6 +2,8 @@
 const { test, beforeEach, afterEach, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
+const { Worker } = require('node:worker_threads');
+const { once } = require('node:events');
 const { createRequire } = require('node:module');
 const { readFileSync } = require('node:fs');
 const path = require('node:path');
@@ -64,6 +66,78 @@ beforeEach(async () => {
 });
 afterEach(async () => { await pool.query('DROP SCHEMA ' + schema + ' CASCADE'); });
 after(async () => { await ledger.close(); await pool.end(); });
+
+test('two gateway replicas collapse matching retries without exhausting their transaction pools',
+  {timeout:30000}, async t => {
+    const key = randomUUID();
+    const replicas = Array.from({length:2}, () => new Worker(path.join(__dirname,'replay-worker.cjs'), {
+      env: {...process.env, DB_POOL_SIZE:'2', PAYMENT_PROVIDER:'simulated'},
+      workerData: { sender:alice, recipientId:bob, key, count:32 },
+    }));
+    t.after(() => Promise.all(replicas.map(worker => worker.terminate())));
+    const results = await Promise.all(replicas.map(async worker => (await once(worker,'message'))[0]));
+    assert.equal(results[0].id,results[1].id);
+    assert.deepEqual(results.map(r => [r.checkouts,r.queued]),[[1,0],[1,0]]);
+    const retry = await post(alice,'/payments',{recipientId:bob,amount:'2.34'},key).expect(201);
+    assert.equal(retry.body.payment.id,results[0].id);
+    await post(alice,'/payments',{recipientId:bob,amount:'2.35'},key).expect(409);
+    assert.equal((await one("SELECT count(*) FROM ledger_entries WHERE type='payment'")).count,'1');
+    assert.equal((await one("SELECT count(*) FROM outbox_events WHERE event_type='fraud_check'")).count,'1');
+    assert.equal(await available(),97.66);
+  });
+
+test('in-flight retries remain isolated by actor, operation, payload and cancellation target', async () => {
+  const { createPayment, cancelPayment } = gateway('./src/controllers/paymentController');
+  const { topUp } = gateway('./src/controllers/walletController');
+  const idempotencyKey = randomUUID();
+  const call = (action, user, body, id) => action(
+    { user:{id:user}, body, params:{id}, idempotencyKey },
+    { status(code) { this.code = code; return this; }, json(body) { return {code:this.code, body}; } },
+    err => { throw err; });
+  const body = { recipientId:bob, amount:'2.34' };
+  const scrape = async () => (await request(app).get('/metrics').expect(200)).text;
+  const joined = text => Number(text.match(/^payment_idempotency_coalesced_total (\d+)$/m)?.[1]);
+  const before = joined(await scrape());
+  assert.ok(Number.isFinite(before));
+  const [first,second,credit,other,matching] = await Promise.all([
+    call(createPayment,alice,body),
+    call(createPayment,alice,{...body,amount:'2.35'}),
+    call(topUp,alice,body,alice),
+    call(createPayment,stranger,body),
+    call(createPayment,alice,{...body}),
+  ]);
+  assert.deepEqual(matching,first);
+  const metrics = await scrape();
+  assert.equal(joined(metrics),before+1);
+  assert.match(metrics,/^payment_idempotency_inflight 0$/m);
+  assert.ok(!metrics.includes(idempotencyKey));
+  assert.deepEqual([first.code,second.code].sort(),[201,409]);
+  assert.equal(credit.code,200);
+  assert.equal(other.code,422);
+  const original = (first.code===201?first:second).body.payment.id;
+  const another = await create();
+  const cancellations = await Promise.all([original,another].map(id=>call(cancelPayment,alice,{},id)));
+  assert.deepEqual(cancellations.map(r=>r.code).sort(),[200,409]);
+  assert.deepEqual((await Promise.all([state(original),state(another)])).sort(),['canceled','pending']);
+});
+
+test('a lost HTTP acceptance response can be retried without a second reservation', async () => {
+  const key = randomUUID();
+  const body = { recipientId:bob, amount:'3.21' };
+  let status;
+  const dropResponse = (req,res) => {
+    res.end = () => { status = res.statusCode; res.destroy(); };
+    app(req,res);
+  };
+  await assert.rejects(request(dropResponse).post('/api/v1/payments')
+    .set('Authorization',token(alice)).set('Idempotency-Key',key).send(body), {code:'ECONNRESET'});
+  assert.equal(status,201);
+  const accepted = await one("SELECT payment_id FROM ledger_entries WHERE type='payment'");
+  const retry = await post(alice,'/payments',body,key).expect(201);
+  assert.equal(retry.body.payment.id,accepted.payment_id);
+  assert.equal((await one("SELECT count(*) FROM outbox_events WHERE event_type='fraud_check'")).count,'1');
+  assert.equal(await available(),96.79);
+});
 
 test('upgrading twice preserves the original lifecycle without inventing events', async () => {
   const id = await create();

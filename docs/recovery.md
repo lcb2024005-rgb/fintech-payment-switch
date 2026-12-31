@@ -2,6 +2,27 @@
 
 A successful HTTP request commits a reservation and a durable job. Settlement happens later. Read the ordered events to find the last committed step. The same history captures changes from the gateway, the Python worker and the ledger.
 
+## Retrying a write after a timeout
+
+Retry an interrupted payment request with the same account, URL, body and `Idempotency-Key`. A timeout can happen after the database commits. A new key could reserve the funds twice. A successful retry returns the original acceptance. Read the payment by ID to see its current state.
+
+Every request goes through authentication and validation. On a single gateway, overlapping attempts with the same user, operation, key, target and payload share one database transaction. A caller disconnecting does not cancel that transaction for other callers. If the transaction fails, callers waiting on it see the failure and the next attempt checks PostgreSQL again. The gateway removes the in-memory record as soon as the attempt finishes.
+
+Each replica has its own in-memory map. The unique key in PostgreSQL still serializes competing claims across replicas. The response, reservation and fraud job commit together. Changing the payload or resource for a committed key returns `409`. A transaction whose rollback fails loses its pool connection so the next request cannot inherit its state.
+
+### Retry pressure test
+
+The [recovery suite](../tests/integration/recovery.test.cjs) starts two Node worker threads with independent controller instances and two-connection PostgreSQL pools. Each submits 32 copies of the same payment in one burst. The table counts transaction checkouts after authentication, excluding HTTP and authentication queries.
+
+| Per replica | Before at `1888969` | With overlapping retries shared |
+| --- | ---: | ---: |
+| Transaction connection checkouts | 32 | 1 |
+| Requests waiting for a connection immediately after submission | 30 | 0 |
+
+The test checks that both replicas return one payment ID and that PostgreSQL records one reservation and one fraud job. A separate HTTP test drops the socket after the gateway prepares the `201` and retries the original request. The burst numbers apply to identical overlapping attempts. Distinct keys, requests arriving later and authentication queries still use the pool.
+
+Prometheus exposes `payment_idempotency_coalesced_total` for attempts that joined an existing write and `payment_idempotency_inflight` for distinct writes currently active or waiting for a connection on each gateway. Neither metric includes user IDs or keys.
+
 ## Try a worker outage
 
 Use a disposable local stack in simulated mode. Complete the [quick start](../README.md#quick-start) in a PowerShell session so `$api`, `$alice` and `$bob` exist. Clear the host database override before running Compose. This exercise pauses provider work for the local stack.

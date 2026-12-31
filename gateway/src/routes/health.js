@@ -6,6 +6,7 @@ const { Router } = require('express');
 const config = require('../config');
 const { healthCheck: dbHealthCheck, query } = require('../config/database');
 const { snapshot } = require('../services/operations');
+const { coalesced, inflight } = require('../middleware/idempotency');
 const { healthCheck: redisHealthCheck } = require('../config/redis');
 const client = require('prom-client');
 
@@ -13,6 +14,8 @@ const router = Router();
 
 // ── Prometheus Metrics Setup ─────────────────────────────────────────────────
 const register = new client.Registry();
+register.registerMetric(coalesced);
+register.registerMetric(inflight);
 
 // Default Node.js metrics (event loop lag, heap usage, etc.)
 client.collectDefaultMetrics({ register });

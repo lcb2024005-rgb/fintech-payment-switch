@@ -17,7 +17,7 @@ The Node.js gateway reserves funds, the Python fraud engine scores a payment, an
 
 | Problem | How this project handles it |
 | --- | --- |
-| Client retries a POST after a timeout | **Idempotency keys** scoped to user and operation. The key claim, the reservation and the stored response commit in one transaction. A replay returns the original response; a changed payload returns `409`. |
+| Client retries a POST after a timeout | [Overlapping retries](docs/recovery.md#retrying-a-write-after-a-timeout) on one gateway share a transaction. PostgreSQL commits the user and operation key, reservation and response together. Other replicas replay the stored response. A changed payload returns `409`. |
 | Database write succeeds but the queue publish fails | **Transactional outbox.** Events are written to `outbox_events` in the same transaction as the payment, then a dispatcher leases and publishes them. |
 | Funds spent twice while a payment is under review | **Reservations.** Available balance subtracts every open payment. Funds move only at settlement. |
 | A worker crashes mid-message | **At-least-once consumers** on Redis Streams consumer groups. `XAUTOCLAIM` recovers idle messages; poison messages go to a dead-letter stream. |
