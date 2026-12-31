@@ -9,7 +9,7 @@
 const Redis = require('ioredis');
 const config = require('./config');
 const logger = require('./logger');
-const { settle } = require('./settlement');
+const { handleDelivery } = require('./delivery');
 
 let redis = null;
 let running = false;
@@ -105,27 +105,8 @@ const start = async () => {
       }
 
       for (const [, messages] of results) {
-        for (const [messageId, fields] of messages) {
-          // Convert flat array [key, val, key, val, ...] to object
-          const message = {};
-          for (let i = 0; i < fields.length; i += 2) {
-            message[fields[i]] = fields[i + 1];
-          }
-
-          logger.debug('Processing settlement message %s', messageId, message);
-
-          const success = await settle(message);
-
-          if (!success && !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(message.payment_id || '')) {
-            await redis.xadd(stream + ':dlq', '*', 'message_id', messageId, 'error', 'invalid payment id');
-          } else if (!success) {
-            logger.warn('Settlement failed, retaining for recovery', { messageId });
-            continue;
-          }
-          // These work queues each have a single consumer group. The database
-          // retains the durable record, so acknowledged messages can be removed.
-          await redis.xack(stream, consumerGroup, messageId);
-          await redis.xdel(stream, messageId);
+        for (const delivery of messages) {
+          await handleDelivery(redis, config.ledgerStream, delivery);
         }
       }
     } catch (err) {

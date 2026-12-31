@@ -147,7 +147,9 @@ jobs:
           STRIPE_SECRET_KEY: sk_test_placeholder
           STRIPE_WEBHOOK_SECRET: whsec_placeholder
 
-      - name: Install ledger and run its unit tests
+      - name: Run ledger unit tests and Redis 7 delivery drills
+        env:
+          TEST_REDIS_URL: redis://localhost:6379
         run: |
           npm ci --prefix ledger-service
           npm --prefix ledger-service test

@@ -19,8 +19,12 @@ pool.on('error', (err) => {
   logger.error('Unexpected PostgreSQL pool error', { error: err.message });
 });
 
+function isPaymentId(id) {
+  return typeof id === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id);
+}
+
 async function settle({ payment_id: id }) {
-  if (typeof id !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id)) {
+  if (!isPaymentId(id)) {
     return false;
   }
   const client = await pool.connect();
@@ -94,4 +98,4 @@ const close = async () => {
   logger.info('PostgreSQL pool closed');
 };
 
-module.exports = { settle, healthCheck, close, pool };
+module.exports = { settle, isPaymentId, healthCheck, close, pool };

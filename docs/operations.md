@@ -116,9 +116,15 @@ Run `python -m pytest ai-engine/tests/test_fraud_delivery.py -q` with `TEST_REDI
 
 The ledger checks for pending messages idle for at least 60 seconds before reading new ones. A replacement worker can claim a delivery left by a crashed consumer. It checks the PostgreSQL payment row under lock before moving funds. A duplicate for an already settled payment is acknowledged without posting again.
 
+Each ledger process registers a distinct consumer name, including when two workers run on one host. After the database transaction, one Redis script checks the current owner, acknowledges the entry and removes it from the single-group stream. If the entry has changed hands or the group has been recreated and has yet to read it, the old worker leaves it alone. The replacement can safely read the committed result from PostgreSQL.
+
+An invalid payment ID goes to `ledger:settlements:dlq` with the source message ID and a fixed error. A failed dead-letter write leaves the entry pending. A database failure on a valid payment also leaves it pending for recovery. Inspect `XPENDING ledger:settlements settlement-group` and `XRANGE ledger:settlements:dlq - + COUNT 10`, substituting configured names as needed. Investigate malformed IDs at the publisher. Both stream keys must be on the same Redis server.
+
 If the settlement group disappears, the worker recreates it from the beginning of the surviving stream. It resets its pending scan and retries a lost group creation reply. The ledger health endpoint reports degraded while the group is being rebuilt. An empty stream after Redis data loss requires the PostgreSQL outbox to republish unfinished settlements on its next check, normally within five minutes of the previous publication.
 
 During recovery, check the ledger heartbeat, the pending count for the settlement group and the payment timeline. Leave pending messages in place for recovery. Run reconciliation after the backlog drains.
+
+To reproduce the worker handoff, set `TEST_REDIS_URL` to disposable Redis 7 and run `node --test ledger-service/tests/delivery.test.js`. These tests simulate the database result while changing Redis ownership, recreating a group during a commit and breaking the dead-letter destination. The full pipeline below exercises actual PostgreSQL postings.
 
 ## Verification
 
