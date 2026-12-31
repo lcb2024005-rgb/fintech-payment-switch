@@ -18,12 +18,12 @@ groups:
           summary: Payments or refunds outstanding for over 15 minutes
           description: Inspect the stalled queue and provider evidence before retrying.
       - alert: PaymentDispatchDelayed
-        expr: payment_outbox_oldest_due_seconds > 60
+        expr: payment_outbox_lane_oldest_due_seconds > 60
         for: 2m
         labels:
           severity: warning
         annotations:
-          summary: Outbox dispatch is delayed
+          summary: '{{ if eq $labels.lane "charges" }}Charge and refund dispatch is delayed{{ else }}Fraud and settlement publication is delayed{{ end }}'
       - alert: PaymentDeliveryFailed
         expr: payment_quarantined_jobs > 0 or payment_dead_letters > 0
         for: 1m

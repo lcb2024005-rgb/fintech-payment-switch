@@ -7,8 +7,7 @@ const streams = {
   settlement: { name: process.env.LEDGER_STREAM_NAME || 'ledger:settlements', expected: 'completed' },
 };
 const lanes = {
-  streams: { filter: "event_type NOT IN ('charge','refund')", size: 16 },
-  charges: { filter: "event_type IN ('charge','refund')", size: 4 },
+  ...require('./dispatchLanes'),
   all: { filter: 'TRUE', size: 16 },
 };
 const loops = new Map();

@@ -40,8 +40,6 @@ tests:
         values: '1 1 1'
       - series: 'payment_redis_up'
         values: '0 0 0'
-      - series: 'payment_outbox_oldest_due_seconds'
-        values: '61 80 100'
     alert_rule_test:
       - eval_time: 2m
         alertname: PaymentDeliveryFailed
@@ -55,9 +53,37 @@ tests:
           - exp_labels: {severity: critical}
             exp_annotations:
               summary: Payment telemetry or Redis is unavailable
+  - interval: 1m
+    input_series:
+      - series: 'payment_outbox_lane_oldest_due_seconds{lane="charges"}'
+        values: '61 80 100 140 0 0'
+      - series: 'payment_outbox_lane_oldest_due_seconds{lane="streams"}'
+        values: '60 61 80 100 140 0'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PaymentDispatchDelayed
+        exp_alerts: []
       - eval_time: 2m
         alertname: PaymentDispatchDelayed
         exp_alerts:
-          - exp_labels: {severity: warning}
+          - exp_labels: {severity: warning, lane: charges}
             exp_annotations:
-              summary: Outbox dispatch is delayed
+              summary: Charge and refund dispatch is delayed
+      - eval_time: 3m
+        alertname: PaymentDispatchDelayed
+        exp_alerts:
+          - exp_labels: {severity: warning, lane: charges}
+            exp_annotations:
+              summary: Charge and refund dispatch is delayed
+          - exp_labels: {severity: warning, lane: streams}
+            exp_annotations:
+              summary: Fraud and settlement publication is delayed
+      - eval_time: 4m
+        alertname: PaymentDispatchDelayed
+        exp_alerts:
+          - exp_labels: {severity: warning, lane: streams}
+            exp_annotations:
+              summary: Fraud and settlement publication is delayed
+      - eval_time: 5m
+        alertname: PaymentDispatchDelayed
+        exp_alerts: []

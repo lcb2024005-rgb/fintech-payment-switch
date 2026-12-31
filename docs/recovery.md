@@ -90,7 +90,7 @@ Prometheus evaluates the [alert rules](../infra/monitoring/payment-alerts.yml) a
 
 | Signal | First action |
 | --- | --- |
-| `PaymentDispatchDelayed` | Inspect worker probes, expired leases and database connections. |
+| `PaymentDispatchDelayed` | Check the [dispatch lane](operations.md#dispatch-lag) in the alert. Inspect the corresponding worker, leases and database connections. |
 | `PaymentWorkerDown` | Check fraud and ledger heartbeats, Redis connectivity and worker logs. |
 | `PaymentStalled` | Run reconciliation, inspect the last event and check the corresponding consumer group. |
 | `PaymentDeliveryFailed` | Inspect dead letters and failed jobs. Find a verified provider receipt and keep unmatched cases reserved. |

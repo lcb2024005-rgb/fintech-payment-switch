@@ -61,9 +61,37 @@ The Operations tab refreshes every 15 seconds while visible. [Prometheus alerts]
 | --- | --- |
 | Worker heartbeat missing for 45 seconds | Inspect the indicated consumer and Redis. A busy HTTP server alone cannot set a heartbeat. A healthy replica covers its stream. Prometheus fires after a further minute. |
 | Transfer or refund outstanding over 15 minutes | Check the stalled queue, provider and outbox. Compare the existing provider reference before taking action. |
-| Dispatch over 60 seconds late for two minutes | Inspect the gateway dispatcher, database and queue depth. |
+| Dispatch over 60 seconds late for two minutes | Check the [dispatch lane](#dispatch-lag) in the alert and inspect the affected worker. |
 | Quarantined jobs or dead letters | Inspect durable evidence and resolve the cause before any replay. Recording a review leaves the alert active. |
 | Redis or a scrape target unavailable | Restore connectivity and confirm the heartbeat and collection timestamps recover. |
+
+## Dispatch lag
+
+The Operations banner flags each queue when its oldest pending job is more than 60 seconds overdue. Prometheus fires `PaymentDispatchDelayed` if the same queue stays over that threshold for two minutes. The alert clears separately for each queue.
+
+| Alert label | Work that is late | First checks |
+| --- | --- | --- |
+| `lane="charges"` | Charges and refunds | Check `charge-worker` health, database access and provider timeouts. Verify provider references before taking any manual action. |
+| `lane="streams"` | Fraud checks and settlement publications | Check `stream-publisher` health, database access and Redis writes. Check consumer heartbeats separately. |
+
+`GET /api/v1/admin/summary` returns both ages in `health.dispatchLagSeconds`. The matching gauge is `payment_outbox_lane_oldest_due_seconds`. The existing `health.lag` and `payment_outbox_oldest_due_seconds` still report the larger age. A future lease or scheduled retry does not count toward lag. An idle queue reports zero even if the worker is offline, so use the worker health probe to check liveness.
+
+<details>
+<summary>Checking query cost on a busy outbox</summary>
+
+The [snapshot query](../gateway/src/services/operations.js) takes the first due row in each queue using the same filters as the workers. On a local PostgreSQL 18.6 database with 100,000 synthetic jobs, both probes used index-only scans. The table shows shared buffer hits plus reads from `EXPLAIN (ANALYZE, BUFFERS)` for each scan.
+
+| Pending jobs | `due_provider_jobs` | `due_publications` |
+| --- | ---: | ---: |
+| 2,000 refunds and 8,000 settlement publications | 3 | 3 |
+| Immediately after marking all refunds processed | 2,005 | 3 |
+| After vacuum with index cleanup | 2 | 3 |
+
+The empty provider queue still had obsolete index entries to visit after the bulk update. Check dead tuples and autovacuum activity when a scrape slows down after a backlog clears. These counts depend on the data layout and cleanup timing.
+
+To repeat the workload, use a fresh disposable schema through migration 004 with workers stopped. Generate rows numbered 1 to 100,000, using a refund for every fifth row and a settlement for the rest. Set the first 90,000 to processed and the remainder to pending. Use empty JSON payloads and set each due time to `now() - (n % 1000) * interval '1 second'`. Analyze the table before the first two plans. For the third, run `VACUUM (ANALYZE, INDEX_CLEANUP ON) outbox_events` on the disposable table.
+
+</details>
 
 ## Settlement recovery after Redis interruptions
 

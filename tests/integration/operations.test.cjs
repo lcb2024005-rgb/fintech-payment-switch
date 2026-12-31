@@ -69,6 +69,48 @@ after(async () => {
   await pool.end();
 });
 
+test('dispatch lag identifies overdue provider jobs and stream publications independently', async t => {
+  const id = randomUUID();
+  const summary = async () => (await get(operator,'admin/summary').expect(200)).body.health;
+  const metrics = async () => (await request(app).get('/metrics').expect(200)).text;
+  t.mock.method(redis,'get',async key => key.endsWith(':heartbeat') ? '1' : null);
+  t.after(() => run("DELETE FROM outbox_events WHERE payload->>'paymentId'=$1",id));
+  const seed = (type,status,delay) => run(`INSERT INTO outbox_events(event_type,status,payload,next_attempt_at)
+    VALUES($1,$2,$3,now()-$4::int*interval '1 second')`,type,status,JSON.stringify({paymentId:id}),delay);
+  await seed('charge','processed',900);
+  await seed('refund','failed',900);
+  await seed('settlement','pending',-3600);
+  const quiet = await summary();
+  assert.deepEqual(quiet.dispatchLagSeconds,{charges:0,streams:0});
+  assert.equal(quiet.lag,0);
+  await seed('charge','pending',95);
+  await seed('refund','pending',160);
+  await seed('fraud_check','pending',75);
+  await seed('settlement','pending',110);
+  const late = await summary();
+  assert.ok(late.dispatchLagSeconds.charges >= 160);
+  assert.ok(late.dispatchLagSeconds.streams >= 110);
+  assert.equal(late.lag,late.dispatchLagSeconds.charges);
+  assert.ok(late.alerts.some(a => a.includes('Charges and refunds')));
+  assert.ok(late.alerts.some(a => a.includes('Stream publication')));
+  const scrape = await metrics();
+  assert.match(scrape,/payment_outbox_lane_oldest_due_seconds\{lane="charges"\} [1-9]\d*/);
+  assert.match(scrape,/payment_outbox_lane_oldest_due_seconds\{lane="streams"\} [1-9]\d*/);
+  assert.ok(!scrape.includes(id));
+  await run(`UPDATE outbox_events SET next_attempt_at=now()+interval '1 hour'
+    WHERE payload->>'paymentId'=$1 AND event_type IN ('charge','refund')`,id);
+  const partial = await summary();
+  assert.equal(partial.dispatchLagSeconds.charges,0);
+  assert.ok(partial.dispatchLagSeconds.streams >= 110);
+  assert.equal(partial.lag,partial.dispatchLagSeconds.streams);
+  assert.ok(!partial.alerts.some(a => a.includes('Charges and refunds')));
+  await run("UPDATE outbox_events SET status='processed' WHERE payload->>'paymentId'=$1 AND status='pending'",id);
+  const cleared = await metrics();
+  assert.match(cleared,/payment_outbox_lane_oldest_due_seconds\{lane="charges"\} 0\n/);
+  assert.match(cleared,/payment_outbox_lane_oldest_due_seconds\{lane="streams"\} 0\n/);
+  assert.match(cleared,/payment_outbox_oldest_due_seconds 0\n/);
+});
+
 test('database role is required even with a forged role claim; a revoked role takes effect immediately', async () => {
   const id = await user();
   await request(app).get('/api/v1/admin/summary').expect(401);

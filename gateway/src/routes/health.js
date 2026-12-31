@@ -30,6 +30,7 @@ register.registerMetric(httpRequestDuration);
 const gauge = (name, help, labelNames = []) =>
   new client.Gauge({ name, help, labelNames, registers: [register] });
 const overdue = gauge('payment_outbox_oldest_due_seconds', 'Seconds since the earliest dispatch became due');
+const laneOverdue = gauge('payment_outbox_lane_oldest_due_seconds', 'Seconds since the oldest due job in each dispatch lane', ['lane']);
 const stalled = gauge('payment_stalled_total_current', 'Open payments or refunds older than fifteen minutes');
 const failed = gauge('payment_quarantined_jobs', 'Quarantined outbox jobs');
 const dead = gauge('payment_dead_letters', 'Messages in dead-letter streams');
@@ -84,6 +85,7 @@ router.get('/metrics', async (req, res, next) => {
   try {
     const health = await snapshot();
     overdue.set(health.lag);
+    for (const [lane, age] of Object.entries(health.dispatchLagSeconds)) laneOverdue.set({ lane }, age);
     stalled.set(health.stalled);
     failed.set(health.failed);
     dead.set(health.deadLetters ?? NaN);
