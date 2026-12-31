@@ -24,7 +24,7 @@ The workloads use separate pods and share one financial database. CloudNativePG 
 
 The gateway and charge workers each target 65% CPU against a 100m request. The publisher, fraud engine and ledger each start with two replicas. A CPU autoscaler cannot detect a blocked network request. Monitor dispatch lag, the readiness probes and reconciliation. Disruption budgets protect one ready replica during voluntary evictions. They cannot cover simultaneous node failures.
 
-Kubernetes sets `FRAUD_CONCURRENCY=3` per fraud pod. This bounds how many messages can overlap database waits. CPU inference stays on the event loop. The sender wallet lock still protects the rolling hourly limit and each delivery retains its own trace. Reclaimed and new batches share the same bound. The consumer waits for active siblings to finish before reconnecting after a broker error. Valid settings range from one to six. Local and Railway deployments default to one.
+Each fraud pod defaults to one delivery at a time. To try overlapping independent database waits, set `SWITCH_FRAUD_CONCURRENCY` to an integer from 1 to 6 before rendering. The renderer passes this to Python as `FRAUD_CONCURRENCY`. Measure the full path, including ledger backlog, before increasing it. The [three-delivery experiment](verification/cluster.md#where-the-time-went) did not show an improvement. CPU inference stays on the event loop. The sender wallet lock still protects the rolling hourly limit and each delivery retains its own trace. Reclaimed and new batches share the same bound. The consumer waits for active siblings to finish before reconnecting after a broker error.
 
 ## Bring up a fresh cluster
 

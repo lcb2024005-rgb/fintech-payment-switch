@@ -56,3 +56,17 @@ test('a public host enables guest restrictions only on the gateway before exposi
   assert.deepEqual(flags,[['gateway','true']]);
   assert.equal(items.some(i=>i.kind==='Ingress'),false);
 });
+
+test('cluster fraud delivery stays sequential unless an explicit bounded width is selected', () => {
+  const render = width => {
+    const {items} = JSON.parse(execFileSync(process.execPath,['infra/k8s/render.cjs'],{
+      env:{...process.env,SWITCH_FRAUD_CONCURRENCY:width},stdio:'pipe',
+    }));
+    return items.filter(i=>i.kind==='Deployment').flatMap(i=>
+      i.spec.template.spec.containers[0].env.filter(e=>e.name==='FRAUD_CONCURRENCY')
+        .map(e=>[i.metadata.name,e.value]));
+  };
+  assert.deepEqual(render(''),[['ai-engine','1']]);
+  assert.deepEqual(render('3'),[['ai-engine','3']]);
+  for (const width of ['0','7','2.5']) assert.throws(()=>render(width),/SWITCH_FRAUD_CONCURRENCY/);
+});

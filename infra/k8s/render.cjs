@@ -16,6 +16,8 @@ function add(apiVersion, kind, name, spec) {
 const imagePrefix = process.env.SWITCH_REGISTRY || 'switch';
 const tag = process.env.SWITCH_TAG || 'drill';
 const traceEndpoint = process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT;
+const fraudWidth = process.env.SWITCH_FRAUD_CONCURRENCY || '1';
+if (!/^[1-6]$/.test(fraudWidth)) throw Error('SWITCH_FRAUD_CONCURRENCY must be an integer from 1 to 6');
 const redisAuth = secret('CACHE_PASSWORD','switch-runtime','cache');
 const securityContext = {
   allowPrivilegeEscalation:false, capabilities:{drop:['ALL']}, runAsNonRoot:true,
@@ -51,7 +53,7 @@ for (const {name,image,port,lane,scale} of workers) {
   if (lane) container.command = ['node','src/worker.js'];
   if (image === 'ai-engine') {
     container.command = ['python3.11','-m','uvicorn','src.main:app','--host','0.0.0.0','--port','8000'];
-    environment.push(env('OPENBLAS_NUM_THREADS','1'),env('OMP_NUM_THREADS','1'),env('FRAUD_CONCURRENCY','3'));
+    environment.push(env('OPENBLAS_NUM_THREADS','1'),env('OMP_NUM_THREADS','1'),env('FRAUD_CONCURRENCY',fraudWidth));
   }
   add('apps/v1','Deployment',name,{
     ...(scale ? {} : {replicas:2}), selector,

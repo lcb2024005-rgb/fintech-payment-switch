@@ -2,6 +2,8 @@
 
 The [recovery workflow](../../.github/workflows/cluster.yml) deploys a fresh three-node k3d cluster, runs a simulated workload and replaces the PostgreSQL primary. See the [aggregate results and receipt digests](cluster.json), [driver](../../tests/load/cluster.cjs) and [reproduction steps](../cluster.md). Every row below comes from a completed Actions job. Further runs publish their timings in the job summary and a JSON artifact.
 
+The table shows the sequential baselines. The separate concurrency experiment is included below and in the JSON.
+
 | Commit and job | Clients × payments | Settled | Exact retries | Accepted/s | HTTP p95 | Pending to settled p95 | Elapsed through settlement | Primary changed |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | [6e31b5b](https://github.com/lcb2024005-rgb/fintech-payment-switch/actions/runs/53084694918/job/164382246010) | 32 × 64 | 2048 | 32 | 182.75 | 277.86 ms | 8.896 s | 19.834 s | 184 s |
@@ -24,11 +26,13 @@ The [instrumented run](https://github.com/lcb2024005-rgb/fintech-payment-switch/
 | Completed → settled | Publication, ledger queue and posting | 353.35 ms | 785.01 ms | 1,036.24 ms |
 | Pending → settled | Entire processing path | 28,197.67 ms | 29,238.40 ms | 29,361.98 ms |
 
-The long delay occurred before the approval event. These measurements cannot separate queueing from the time spent in an individual query or model call. Percentiles from different stages cannot be added. The Kubernetes configuration now allows three concurrent deliveries per fraud consumer to overlap independent database waits. Compare subsequent summaries to this baseline with the same client count. The default outside Kubernetes remains one.
+The long delay occurred before the approval event. These measurements cannot separate queueing from the time spent in an individual query or model call. Percentiles from different stages cannot be added.
+
+In a [follow-up experiment](https://github.com/lcb2024005-rgb/fintech-payment-switch/actions/runs/53089665044/job/164398041390) with three concurrent deliveries per fraud consumer, all 8,192 payments settled. The p95 values were 42.15 s before approval, 338 ms from approval to completion and 10.13 s from completion to settlement. Total p95 was 45.80 s and acceptance averaged 140.02/s. This failed to demonstrate an improvement. Fresh runners can have different CPU and storage performance, so the change alone cannot explain the difference. The default remains one delivery at a time. Use the configuration option to repeat the experiment on a fixed cluster.
 
 ## Recovery evidence
 
-- The first run used a client inside a gateway container. The larger runs use a dedicated client pod, observe two ready gateways growing to five, and replace one active stream publisher during the workload. The provider worker also has a CPU autoscaler. No provider scale-out is required for this test.
+- The first run used a client inside a gateway container. The larger runs used a dedicated client pod, observed two ready gateways growing to five, and replaced one active stream publisher during the workload. The provider worker also has a CPU autoscaler. No provider scale-out is required for this test.
 - CloudNativePG reported two streaming synchronous candidates before load. The database required an acknowledgement from at least one standby. After draining, the drill deleted the writer pod with Kubernetes graceful termination enabled. A different writer was detected after 184 seconds in the original configuration and 13 seconds in each of the next three runs. The later configuration limits the wait for client disconnects to 10 seconds and allows up to 120 seconds for shutdown.
 - The driver checked a digest of all sorted settlement receipts and reconciled both before and after promotion. It then posted a fresh transfer through the gateway and retried it. Exactly one new settlement was observed and reconciliation remained clean.
 

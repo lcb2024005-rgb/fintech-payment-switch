@@ -31,7 +31,8 @@
     "primaryAfter": "switch-db-2",
     "promotionObservedSeconds": 184,
     "receiptsAndReconciliationVerified": true,
-    "postFailoverWriteAndReplayVerified": true
+    "postFailoverWriteAndReplayVerified": true,
+    "concurrentDeliveriesPerFraudWorker": 1
   },
   {
     "commit": "8c36e6341d74392610e3621c5b09cbf10d6e852c",
@@ -65,7 +66,8 @@
     "primaryAfter": "switch-db-2",
     "promotionObservedSeconds": 13,
     "receiptsAndReconciliationVerified": true,
-    "postFailoverWriteAndReplayVerified": true
+    "postFailoverWriteAndReplayVerified": true,
+    "concurrentDeliveriesPerFraudWorker": 1
   },
   {
     "commit": "cafb4e3aa092b08a4c3c578fbc9deae3165ad631",
@@ -99,7 +101,8 @@
     "primaryAfter": "switch-db-2",
     "promotionObservedSeconds": 13,
     "receiptsAndReconciliationVerified": true,
-    "postFailoverWriteAndReplayVerified": true
+    "postFailoverWriteAndReplayVerified": true,
+    "concurrentDeliveriesPerFraudWorker": 1
   },
   {
     "commit": "bc8094367b77720929d3805ba86d2da5125fa764",
@@ -153,6 +156,62 @@
     "primaryAfter": "switch-db-2",
     "promotionObservedSeconds": 13,
     "receiptsAndReconciliationVerified": true,
-    "postFailoverWriteAndReplayVerified": true
+    "postFailoverWriteAndReplayVerified": true,
+    "concurrentDeliveriesPerFraudWorker": 1
+  },
+  {
+    "commit": "44a2896fffea62f2b02967f037e1dcf96b62bf4d",
+    "run": "https://github.com/lcb2024005-rgb/fintech-payment-switch/actions/runs/53089665044/job/164398041390",
+    "measurements": {
+      "clients": 64,
+      "perClient": 128,
+      "settled": 8192,
+      "retries": 64,
+      "issues": 0,
+      "stagesMs": {
+        "fraud": {
+          "p50": 32768.42,
+          "p95": 42149.25,
+          "p99": 42537.36,
+          "max": 42768.64
+        },
+        "provider": {
+          "p50": 110.81,
+          "p95": 337.54,
+          "p99": 491.16,
+          "max": 1155.48
+        },
+        "ledger": {
+          "p50": 6971.83,
+          "p95": 10134.88,
+          "p99": 10536.22,
+          "max": 11339.77
+        }
+      },
+      "acceptanceMs": {
+        "p50": 436.28,
+        "p95": 652.44,
+        "p99": 1017.26,
+        "max": 1586.73
+      },
+      "settlementMs": {
+        "p50": 42620.12,
+        "p95": 45800.57,
+        "p99": 46083.37,
+        "max": 46352.19
+      },
+      "acceptanceSeconds": 58.506,
+      "throughSettlementSeconds": 90.834,
+      "acceptedPerSecond": 140.02,
+      "digest": "0e7416763aa1230e95b6b15e3dfb023e6fc11e4ee3df4f16efaf9dd9ba15e428"
+    },
+    "synchronousCandidates": 2,
+    "peakReadyGateways": 5,
+    "primaryBefore": "switch-db-1",
+    "primaryAfter": "switch-db-2",
+    "promotionObservedSeconds": 13,
+    "receiptsAndReconciliationVerified": true,
+    "postFailoverWriteAndReplayVerified": true,
+    "concurrentDeliveriesPerFraudWorker": 3
   }
 ]
