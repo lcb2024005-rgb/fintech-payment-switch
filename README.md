@@ -184,7 +184,7 @@ Compose publishes every port on `127.0.0.1` only. The Nginx file in `infra/nginx
 - **Stripe test mode:** set `PAYMENT_PROVIDER=stripe-test`, a private `sk_test_` key and the webhook signing secret in your untracked `.env`. Forward test webhooks to `/api/v1/webhooks/stripe`. The adapter uses Stripe's test card. Never use this project for live funds.
 - **Simulator:** `simulated` works in development and test only. Each payment records its provider, and a worker refuses to switch providers for outstanding work.
 - **Fraud scoring:** without trained artifacts the engine uses demo rules and reports `degraded` health. `FALLBACK_THRESHOLD=0.55` (rules) and `FRAUD_THRESHOLD=0.85` (model) are independent and uncalibrated. Automatic IP blocking (`AUTO_BLOCK_IP`) is off by default because many customers can share an address.
-- **Hourly send limit:** `HOURLY_SEND_LIMIT=10000` blocks a payment that would take a sender's approved total above this USD amount within one hour. It applies from the second payment onward; a single payment is judged by scoring alone. The payment records `blockReason` as `hourly_limit` or `fraud_score`. Set `0` to disable.
+- **Hourly send limit** — `HOURLY_SEND_LIMIT=10000` blocks a payment when it would push multiple transfers above $10,000 in a [rolling hour](docs/recovery.md#hourly-limits-for-delayed-payments). The worker checks payment creation times even when messages arrive out of order. A single payment is judged by scoring alone. The payment records `blockReason` as `hourly_limit` or `fraud_score`. Set the limit to `0` to disable it.
 - **Training:** from `ai-engine/`, run `python -m src.model.train` on synthetic data, then rebuild the image. Artifacts are git-ignored. Load only trusted joblib files. Synthetic scores say nothing about real-world precision or recall.
 
 ## Testing
@@ -193,7 +193,8 @@ Compose publishes every port on `127.0.0.1` only. The Nginx file in `infra/nginx
 | --- | --- | --- |
 | Gateway unit tests (Jest) | `npm --prefix gateway test` | nothing |
 | Ledger tests (`node:test`) | `npm --prefix ledger-service test` | Set `TEST_REDIS_URL` for the Redis 7 delivery tests. Other tests run offline. |
-| Fraud engine tests (pytest) | `python -m pytest ai-engine/tests -q` | Set `TEST_REDIS_URL` for the Redis 7 delivery tests. Other tests run offline. |
+| Fraud engine tests (pytest) | `python -m pytest ai-engine/tests -q` | Set `TEST_DATABASE_URL` for hourly decisions and `TEST_REDIS_URL` for stream delivery. Other tests run offline. |
+| [Hourly limit query plans](docs/recovery.md#hourly-limits-for-delayed-payments) | `python ai-engine/measure_hourly_limit.py` | Disposable PostgreSQL via `TEST_DATABASE_URL` |
 | PostgreSQL integration | `npm --prefix gateway run test:integration` | PostgreSQL |
 | [PostgreSQL restore drill](docs/recovery.md#postgresql-restore-drill) | `npm --prefix gateway run test:restore` | Disposable local PostgreSQL, matching `pg_dump` and `pg_restore` |
 | [Wallet statement query plans](docs/recovery.md#wallet-statement-pagination) | `node tests/load/statement_plan.cjs` | Disposable PostgreSQL via `TEST_DATABASE_URL` |

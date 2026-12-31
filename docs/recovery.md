@@ -102,6 +102,27 @@ These are shared buffer hits plus reads from local PostgreSQL 18.6 with the same
 
 The original first page sorted 10,000 top-ups. With the new query each source returned 21 candidates on both pages. The counts describe this fixture and query plan. Cache state, data distribution and PostgreSQL version can change the results.
 
+## Hourly limits for delayed payments
+
+The fraud worker checks the sender's approved, processing, completed and settled v2 payments using their creation times in PostgreSQL. Each decision locks the sender's wallet and reads a fresh snapshot after acquiring the lock. This serializes concurrent approvals while allowing different senders to proceed independently.
+
+An older payment may reach the worker after newer payments have already been approved. The worker checks every rolling hour containing the candidate, including windows ending at those later payments. An hour includes its end and excludes its start. Payments exactly 60 minutes apart never share a window. A total equal to the configured limit passes, and the rule applies only when a window contains at least two payments.
+
+For example, consider two approved $4,000 transfers and a delayed $3,000 request created at noon. With a $10,000 limit, transfers at 11:20 and 12:40 permit the request because no hour contains all three. Transfers at 11:40 and 12:20 cause a block. The worker records `hourly_limit` and leaves the blocked request without a charge job.
+
+### Check the decision query
+
+With `TEST_DATABASE_URL` set to a disposable database, run `python -m pytest ai-engine/tests/test_hourly_limit.py -q` and `python ai-engine/measure_hourly_limit.py`. The plan script creates a private schema, loads 50,000 transfers per sender and runs the worker's query with and without the `hourly_sender_payments` index from migration 004. It rolls back the temporary index removal and drops its schema on exit.
+
+The candidate adds $1 to $60 of recent transfers. Both plans blocked it at a $60 limit and approved it at $61. On PostgreSQL 18.6, the $61 check produced these results after vacuum and analysis.
+
+| History lookup | Index entries returned | Shared block accesses | Execution time |
+| --- | ---: | ---: | ---: |
+| Creation time alone | 50,061 | 1,216 | 26.837 ms |
+| Sender and creation time | 60 | 7 | 0.101 ms |
+
+These are individual warm query plans on synthetic data. The second sender's 50,000 transfers all fall inside the last hour. Real results depend on account activity, cache state and table maintenance. The measurement excludes time waiting for a wallet lock and recording the decision.
+
 ## Provider review
 
 The 23-hour limit is a local safeguard for Stripe test **creates**. The request key is `payment:<payment UUID>` or `refund:<refund UUID>`. A bound reference can be retrieved past that limit. An unknown outcome remains reserved. The failed job itself is the review case.
@@ -151,6 +172,8 @@ npm.cmd --prefix gateway run reconcile
 Both migrations are transactional and repeatable. Migration 004 installs the history and transition checks. It takes table locks. It adds a single `snapshot: true` observation for existing v2 states. Its timestamp is the migration time. It resumes lookups for processing charges and refunds with known provider references and retires stale failed jobs for final outcomes. Unknown creates stay quarantined. Investigate reconciliation output before resuming. Deploy all writers together. Rolling back after new postings requires reconciling the snapshot with intervening provider activity and refunds.
 
 The SQL triggers guard against application mistakes. The demo shares a database owner across services. Administrative access can bypass these controls. Protect the database and use only disposable test funds.
+
+If an earlier draft of migration 004 is already installed, rerun the updated migration with writers stopped to add the sender and time index. Allow time to build it on large payment histories.
 
 ## PostgreSQL restore drill
 

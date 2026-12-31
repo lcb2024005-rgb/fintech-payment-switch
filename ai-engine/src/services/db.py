@@ -17,6 +17,35 @@ logger = logging.getLogger(__name__)
 # Module-level pool reference
 _pool: Optional[AsyncConnectionPool] = None
 
+# A delayed delivery can land between already approved payments. All amounts
+# are positive, so check each possible right endpoint from the candidate on.
+# PostgreSQL timestamps have microsecond precision. RANGE includes both ends,
+# so subtract one tick to keep the lower edge of (end - 1 hour, end] open.
+HOURLY_LIMIT_SQL = """
+    WITH candidate AS (
+        SELECT sender_id, created_at, amount
+        FROM ledger_entries
+        WHERE payment_id=%s AND status='pending' AND type='payment' AND metadata->>'flow'='v2'
+    ), nearby AS (
+        SELECT e.created_at, e.amount
+        FROM candidate p JOIN ledger_entries e ON e.sender_id=p.sender_id
+        WHERE e.type='payment' AND e.metadata->>'flow'='v2'
+          AND e.status IN ('approved','processing','completed','settled')
+          AND e.created_at > p.created_at - interval '1 hour'
+          AND e.created_at < p.created_at + interval '1 hour'
+        UNION ALL
+        SELECT created_at, amount FROM candidate
+    ), windows AS (
+        SELECT created_at, sum(amount) OVER w AS total, count(*) OVER w AS payments
+        FROM nearby
+        WINDOW w AS (ORDER BY created_at RANGE BETWEEN
+                     (interval '1 hour' - interval '1 microsecond') PRECEDING AND CURRENT ROW)
+    )
+    SELECT 1 FROM windows w CROSS JOIN candidate p
+    WHERE w.created_at >= p.created_at AND w.payments > 1 AND w.total > %s
+    LIMIT 1
+"""
+
 
 async def init_pool() -> None:
     """Initialize the async PostgreSQL connection pool."""
@@ -81,14 +110,7 @@ async def update_transaction_status(payment_id: str, status: str, fraud_score: f
                 """SELECT 1 FROM wallets WHERE user_id=(
                      SELECT sender_id FROM ledger_entries WHERE payment_id=%s) FOR UPDATE""",
                 (payment_id,))
-            result = await conn.execute(
-                """SELECT 1 FROM ledger_entries p JOIN ledger_entries e ON e.sender_id=p.sender_id
-                   WHERE p.payment_id=%s AND e.payment_id<>p.payment_id
-                     AND e.type='payment' AND e.metadata->>'flow'='v2'
-                     AND e.status IN ('approved','processing','completed','settled')
-                     AND e.created_at > p.created_at - interval '1 hour'
-                   GROUP BY p.amount HAVING sum(e.amount) + p.amount > %s""",
-                (payment_id, settings.hourly_send_limit))
+            result = await conn.execute(HOURLY_LIMIT_SQL, (payment_id, settings.hourly_send_limit))
             if await result.fetchone():
                 status, reason = "blocked", "hourly_limit"
         result = await conn.execute(

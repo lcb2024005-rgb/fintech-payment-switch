@@ -10,6 +10,12 @@ CREATE INDEX IF NOT EXISTS open_wallet_debits ON ledger_entries(sender_id) INCLU
   WHERE type IN ('payment','refund') AND metadata->>'flow'='v2'
     AND status IN ('pending','approved','processing','completed');
 
+-- Match the fraud worker's time range while it holds the sender's wallet lock.
+CREATE INDEX IF NOT EXISTS hourly_sender_payments
+  ON ledger_entries(sender_id,created_at) INCLUDE (amount)
+  WHERE type='payment' AND metadata->>'flow'='v2'
+    AND status IN ('approved','processing','completed','settled');
+
 -- Match the wallet statement's cursor order, including undated legacy rows.
 CREATE INDEX IF NOT EXISTS statement_sent
   ON settlements(sender_id,COALESCE(settled_at,'-infinity'::timestamptz) DESC,payment_id DESC);

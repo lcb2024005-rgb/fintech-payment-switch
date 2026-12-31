@@ -70,7 +70,7 @@ jobs:
 
       - name: Run Ruff
         working-directory: ./ai-engine
-        run: ruff check src/ tests/
+        run: ruff check src/ tests/ measure_hourly_limit.py
 
       - name: Run Bandit security scan
         working-directory: ./ai-engine
@@ -182,6 +182,7 @@ jobs:
         working-directory: ./ai-engine
         run: pytest tests/ -v --tb=short
         env:
+          TEST_DATABASE_URL: postgresql://gateway_user:gateway_secret_password@localhost:5432/payments_db
           REDIS_URL: redis://localhost:6379
           TEST_REDIS_URL: redis://localhost:6379
 
