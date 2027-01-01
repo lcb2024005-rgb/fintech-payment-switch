@@ -78,4 +78,12 @@ After all transfers settle and before the promotion check, the drill reads the [
 
 The [workflow](../.github/workflows/cluster.yml) builds all three images on a hosted runner and imports them into three k3d nodes. It creates and discards its own cluster. The [drill](../tests/integration/cluster-drill.sh) refuses to run outside GitHub Actions, the dedicated namespace and the expected k3d context. Never run the destructive drill against a shared database.
 
-Check the workflow log for the number of synchronous candidates, peak ready gateway count, replacement of a stream publisher, distinct primary names, unchanged receipt digest and the post-promotion write. The downloadable JSON contains aggregate timings and a digest. When a drill fails, use the pod events and migration logs in the diagnostics step to distinguish startup failures from payment failures.
+Check the workflow log for the number of synchronous candidates, peak ready gateway count, replacement of a stream publisher, distinct primary names, unchanged receipt digest and the post-promotion write. When a drill fails, use the pod events and migration logs in the diagnostics step to distinguish startup failures from payment failures.
+
+### Client retries during primary replacement
+
+The [replay probe](../tests/load/promotion.cjs) runs inside the load pod. It signs a fresh token for one sender and repeats that sender's first $0.50 POST with the original body and idempotency key. The drill waits for an exact match before deleting the primary. Every successful attempt must return HTTP 201 and the entire original acceptance response, including its payment ID. That response still says `pending` even after settlement. The separate receipt digest and reconciliation checks verify the final state.
+
+The client sends one request at a time, waits 500 ms between attempts and allows two seconds for the headers and body. A conflict, unexpected HTTP status below 500 or changed response fails the drill. The client counts HTTP 5xx responses, network errors and timeouts separately. It requires three consecutive matches from requests started after the runner signals that it observed a new primary. The probe has a five-minute deadline.
+
+The Actions summary and `promotionReplay` in the JSON artifact include the longest interval between successful replies from this client, measured with its monotonic clock. That gap includes retry waits and request latency. A healthy service can have a gap of 500 ms or more. The operator's promotion interval is timed separately. Neither measurement gives exact downtime or availability for new payments. The probe removes the saved response from the pod before its first request. Only aggregate counts and timings leave the pod for this check.

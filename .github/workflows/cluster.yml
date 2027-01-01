@@ -9,6 +9,7 @@ on:
       - 'tests/integration/cluster-drill.sh'
       - 'tests/load/cluster.cjs'
       - 'tests/load/fraud.cjs'
+      - 'tests/load/promotion.cjs'
       - 'tests/load/report.cjs'
       - 'tests/load/driver.yaml'
       - 'ai-engine/requirements.txt'

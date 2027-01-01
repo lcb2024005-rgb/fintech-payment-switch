@@ -46,13 +46,22 @@ print(urlopen("http://127.0.0.1:8000/metrics", timeout=5).read().decode())' > "$
 done
 [[ ${#snapshots[@]} -eq 2 ]]
 node tests/load/fraud.cjs "$RUNNER_TEMP/results.json" "${snapshots[@]}"
-cat "$RUNNER_TEMP/results.json"
 k get hpa
 echo "Peak ready gateways: $peak"
 [[ $peak -gt 2 && $replaced == true ]]
 k rollout status deployment/stream-publisher --timeout=120s
 digest=$(node -p 'require(process.env.RUNNER_TEMP+"/results.json").digest')
 [[ $digest =~ ^[0-9a-f]{64}$ ]]
+# Require one exact replay before deleting the primary. The probe has its own deadline.
+probe_log="$RUNNER_TEMP/promotion.log"
+k exec -i pod/load-driver -- node - promotion < tests/load/promotion.cjs > "$probe_log" &
+probe_pid=$!
+for i in {1..30}; do
+  if [[ -s $probe_log ]] && grep -qx READY "$probe_log"; then break; fi
+  kill -0 "$probe_pid" 2>/dev/null || break
+  sleep 1
+done
+grep -qx READY "$probe_log"
 # Verify an acknowledged write set through a primary replacement and a fresh connection.
 start=$(date +%s)
 k delete pod "$initial" --wait=false
@@ -64,6 +73,8 @@ done
 [[ $next =~ ^switch-db-[0-9]+$ && $initial != "$next" ]]
 elapsed=$(($(date +%s)-start))
 echo "Primary changed from $initial to $next after ${elapsed}s"
+k exec pod/load-driver -- touch /tmp/drill-primary-changed
+wait "$probe_pid"
 k wait cluster.postgresql.cnpg.io/switch-db --for=condition=Ready --timeout=300s
 k rollout status deployment/gateway --timeout=120s
 [[ $(load verify) == "$digest" ]]
@@ -103,4 +114,5 @@ const client = new Client({connectionString:process.env.DATABASE_URL});
 NODE
 
 # Publish only after receipt verification and the post-promotion write succeed.
-node tests/load/report.cjs "$RUNNER_TEMP/results.json" "$peak" "$elapsed" >> "$GITHUB_STEP_SUMMARY"
+node tests/load/report.cjs "$RUNNER_TEMP/results.json" "$peak" "$elapsed" "$probe_log" >> "$GITHUB_STEP_SUMMARY"
+cat "$RUNNER_TEMP/results.json"

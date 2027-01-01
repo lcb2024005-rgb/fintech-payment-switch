@@ -1,5 +1,6 @@
 // Run only inside the throwaway k3d drill, via kubectl exec -i ... -- node - .
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const { randomUUID, createHash } = require('node:crypto');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { Pool } = require('pg');
@@ -56,6 +57,7 @@ async function run() {
     db.release(true);
   }
   const accepted = new Map(), http = [];
+  let replay;
   const start = performance.now();
   const results = await Promise.allSettled(senders.map(async (sender,i)=>{
     const token = jwt.sign({id:sender},process.env.JWT_SECRET,{expiresIn:'15m'});
@@ -67,14 +69,21 @@ async function run() {
           headers:{Authorization:'Bearer '+token,'Content-Type':'application/json','Idempotency-Key':key},
           body:JSON.stringify({recipientId,amount:'0.50'}),signal:AbortSignal.timeout(30000)});
         assert.equal(res.status,201,'Unexpected payment status '+res.status);
-        return (await res.json()).payment.id;
+        return res.json();
       };
       const before = performance.now();
-      const id = await post();
+      const response = await post();
       http.push(performance.now()-before);
+      const {id} = response.payment;
       assert.ok(id && !accepted.has(id));
       accepted.set(id,{sender,recipientId});
-      if (j===0) assert.equal(await post(),id,'Retry changed the payment ID');
+      if (i===0 && j===0) {
+        const p = response.payment;
+        assert.ok(p.senderId===sender && p.recipientId===recipientId && p.idempotencyKey===key &&
+          p.provider==='simulated' && p.amount===0.5 && p.currency==='USD','Invalid replay fixture');
+        replay = response;
+      }
+      if (j===0) assert.equal((await post()).payment.id,id,'Retry changed the payment ID');
     }
   }));
   for (const result of results) if (result.status==='rejected') throw result.reason;
@@ -110,6 +119,8 @@ async function run() {
   assert.equal((await pool.query(`SELECT 1 FROM wallets
     WHERE balance<>CASE WHEN user_id=ANY($1::uuid[]) THEN 0 ELSE $2::numeric END`,[senders,funding])).rowCount,0);
   const digest = await receipts();
+  // Only this pod sees the original response. The probe removes it before replay.
+  fs.writeFileSync('/tmp/drill-accepted.json',JSON.stringify(replay),{flag:'wx',mode:0o600});
   const stagesMs = Object.fromEntries(['fraud','provider','ledger'].map(stage=>
     [stage,stats(rows.map(row=>row[stage]))]));
   console.log(JSON.stringify({clients,perClient,settled:total,retries:clients,issues:0,stagesMs,

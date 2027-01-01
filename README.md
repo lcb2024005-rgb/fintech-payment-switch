@@ -250,6 +250,8 @@ Python must be available as `python` or through the `PYTHON` environment variabl
 
 In [three 8,192-payment Kubernetes runs](docs/verification/cluster.md), all payments settled, each of 64 replays per run returned the original ID, and reconciliation found zero issues. Ready gateways rose from two to five. All three runs detected a new PostgreSQL primary after 13 seconds. HTTP acceptance exceeded 190 payments per second in each burst, while the 95th percentile time to settlement was 29.2–44.8 seconds. These baseline runs used sequential fraud consumers, a simulated provider and three nodes on a single CI runner.
 
+The current drill also [retries one payment during primary replacement](docs/cluster.md#client-retries-during-primary-replacement). It checks the entire original response and reports the longest gap between successful replies separately from the time Kubernetes takes to report a new primary.
+
 An [experiment with three concurrent deliveries per fraud worker](docs/verification/cluster.md#where-the-time-went) reached a settlement p95 of 45.8 seconds. It did not demonstrate a speedup. Concurrency above one remains opt-in.
 
 ### Earlier local measurements

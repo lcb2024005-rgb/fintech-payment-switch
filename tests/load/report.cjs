@@ -1,7 +1,11 @@
 // Render the checked workload for the GitHub Actions run summary.
 const fs = require('node:fs');
-const [path, peak, seconds] = process.argv.slice(2);
+const {readStats} = require('./promotion.cjs');
+const [path, peak, seconds, probeLog] = process.argv.slice(2);
 const result = JSON.parse(fs.readFileSync(path,'utf8'));
+const replay = readStats(fs.readFileSync(probeLog,'utf8'));
+result.promotionReplay = replay;
+fs.writeFileSync(path,JSON.stringify(result)+'\n');
 const {clients,perClient,settled,retries,issues,acceptanceMs,stagesMs,settlementMs} = result;
 console.log('## Kubernetes recovery drill');
 console.log();
@@ -35,5 +39,11 @@ console.log(`Peak ready gateways reached ${Number(peak)}. A stream publisher was
   `After the burst, a different PostgreSQL primary was observed after ${Number(seconds)} s. `+
   'Receipts still matched and a new write settled once after replay.');
 console.log();
+console.log(`During primary replacement, ${replay.matched} of ${replay.attempts} attempts returned the exact original response. `+
+  `There were ${replay.serverErrors} HTTP 5xx responses, ${replay.timeouts} timeouts and ${replay.networkErrors} network errors. `+
+  `The longest gap between successful replies was ${replay.maxSuccessGapMs} ms. `+
+  `The client waited ${replay.intervalMs} ms between attempts and used a ${replay.requestTimeoutMs} ms timeout. `+
+  `It verified ${replay.consecutiveAfterPromotion} consecutive matches after observing the new primary.`);
+console.log();
 console.log('The three k3d nodes share one runner. Timings include queue delays. '+
-  'Promotion time does not measure client downtime. See the JSON artifact for the receipt digest.');
+  'The sampled gap includes retry delays and does not measure exact downtime. See the JSON artifact for the receipt digest.');
