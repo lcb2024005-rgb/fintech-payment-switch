@@ -213,5 +213,94 @@
     "receiptsAndReconciliationVerified": true,
     "postFailoverWriteAndReplayVerified": true,
     "concurrentDeliveriesPerFraudWorker": 3
+  },
+  {
+    "commit": "593eeb835673f96ca90b2f905bd358f6cdc11bc9",
+    "run": "https://github.com/lcb2024005-rgb/fintech-payment-switch/actions/runs/53101796063/job/164436217524",
+    "measurements": {
+      "clients": 64,
+      "perClient": 128,
+      "settled": 8192,
+      "retries": 64,
+      "issues": 0,
+      "stagesMs": {
+        "fraud": {
+          "p50": 29747.19,
+          "p95": 30679.84,
+          "p99": 30764.68,
+          "max": 30870.34
+        },
+        "provider": {
+          "p50": 148.33,
+          "p95": 324.2,
+          "p99": 448.26,
+          "max": 737.42
+        },
+        "ledger": {
+          "p50": 700.87,
+          "p95": 1377.49,
+          "p99": 2130.41,
+          "max": 2406.53
+        }
+      },
+      "acceptanceMs": {
+        "p50": 305.1,
+        "p95": 488.51,
+        "p99": 719.61,
+        "max": 1157.92
+      },
+      "settlementMs": {
+        "p50": 30656.97,
+        "p95": 31430.91,
+        "p99": 31535.21,
+        "max": 31736.98
+      },
+      "acceptanceSeconds": 41.195,
+      "throughSettlementSeconds": 71.216,
+      "acceptedPerSecond": 198.86,
+      "digest": "74e4ffc37a110059eb47770e6e2f67ecd0262d93c2296286d09f30656610dbfc",
+      "fraudTiming": {
+        "skipped": 0,
+        "publication": {
+          "samples": 8192,
+          "meanMs": 298.23
+        },
+        "queue": {
+          "samples": 8192,
+          "meanMs": 26545.617
+        },
+        "lookup": {
+          "samples": 8192,
+          "meanMs": 2.285
+        },
+        "scoring": {
+          "samples": 8192,
+          "meanMs": 0.085
+        },
+        "commit": {
+          "samples": 8192,
+          "meanMs": 13.64
+        }
+      },
+      "promotionReplay": {
+        "attempts": 31,
+        "matched": 27,
+        "serverErrors": 4,
+        "timeouts": 0,
+        "networkErrors": 0,
+        "maxSuccessGapMs": 2585.66,
+        "intervalMs": 500,
+        "requestTimeoutMs": 2000,
+        "consecutiveAfterPromotion": 3
+      }
+    },
+    "synchronousCandidates": 2,
+    "peakReadyGateways": 5,
+    "primaryBefore": "switch-db-1",
+    "primaryAfter": "switch-db-2",
+    "promotionObservedSeconds": 14,
+    "receiptsAndReconciliationVerified": true,
+    "postFailoverWriteAndReplayVerified": true,
+    "concurrentDeliveriesPerFraudWorker": 1
   }
 ]
