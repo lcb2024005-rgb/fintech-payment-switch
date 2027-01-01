@@ -75,7 +75,7 @@ jobs:
 
       - name: Run Ruff
         working-directory: ./ai-engine
-        run: ruff check src/ tests/ measure_hourly_limit.py
+        run: ruff check src/ tests/ measure_hourly_limit.py measure_decision.py
 
       - name: Run Bandit security scan
         working-directory: ./ai-engine

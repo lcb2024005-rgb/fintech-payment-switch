@@ -199,6 +199,7 @@ Compose publishes every port on `127.0.0.1` only. The Nginx file in `infra/nginx
 | Ledger tests (`node:test`) | `npm --prefix ledger-service test` | Set `TEST_REDIS_URL` for the Redis 7 delivery tests. Other tests run offline. |
 | Fraud engine tests (pytest) | `python -m pytest ai-engine/tests -q` | Set `TEST_DATABASE_URL` for hourly decisions and `TEST_REDIS_URL` for stream delivery. Other tests run offline. |
 | [Hourly limit query plans](docs/recovery.md#hourly-limits-for-delayed-payments) | `python ai-engine/measure_hourly_limit.py` | Disposable PostgreSQL via `TEST_DATABASE_URL` |
+| [Fraud decision database benchmark](docs/recovery.md#fraud-decision-database-benchmark) | `python ai-engine/measure_decision.py` | Disposable PostgreSQL via `TEST_DATABASE_URL` |
 | PostgreSQL integration | `npm --prefix gateway run test:integration` | PostgreSQL |
 | [PostgreSQL restore drill](docs/recovery.md#postgresql-restore-drill) | `npm --prefix gateway run test:restore` | Disposable local PostgreSQL, matching `pg_dump` and `pg_restore` |
 | [Wallet statement query plans](docs/recovery.md#wallet-statement-pagination) | `node tests/load/statement_plan.cjs` | Disposable PostgreSQL via `TEST_DATABASE_URL` |

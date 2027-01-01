@@ -56,6 +56,9 @@ async def init_pool() -> None:
 
     _pool = AsyncConnectionPool(
         conninfo=settings.database_url,
+        # Lookups and health probes are single statements. Decisions open
+        # their own transaction to keep the sender lock until commit.
+        kwargs={"autocommit": True},
         min_size=2,
         max_size=10,
         open=False,
@@ -102,7 +105,7 @@ async def update_transaction_status(payment_id: str, status: str, fraud_score: f
     if status not in ("approved", "blocked") or not 0 <= fraud_score <= 1:
         raise ValueError("Invalid fraud decision")
     reason = "fraud_score" if status == "blocked" else None
-    async with _pool.connection() as conn:
+    async with _pool.connection() as conn, conn.transaction():
         if status == "approved" and settings.hourly_send_limit > 0:
             # Decide one payment per sender at a time, or parallel workers could each
             # approve a part without seeing the other. The next statement gets a
@@ -114,21 +117,22 @@ async def update_transaction_status(payment_id: str, status: str, fraud_score: f
             result = await conn.execute(HOURLY_LIMIT_SQL, (payment_id, settings.hourly_send_limit))
             if await result.fetchone():
                 status, reason = "blocked", "hourly_limit"
+        # Only the row that won the pending transition can create a charge.
         result = await conn.execute(
-            """UPDATE ledger_entries SET status=%s, fraud_score=%s,
-                 metadata=metadata || jsonb_strip_nulls(jsonb_build_object('blockReason', %s::text))
-               WHERE payment_id=%s AND type='payment' AND metadata->>'flow'='v2'
-                 AND status='pending' RETURNING payment_id""",
-            (status, round(fraud_score, 3), reason, payment_id))
-        if not await result.fetchone():
-            return None  # concurrent delivery already decided the payment
-        if status == "approved":
-            await conn.execute(
-                """INSERT INTO outbox_events(event_type,payload)
-                   VALUES ('charge', jsonb_strip_nulls(jsonb_build_object(
-                     'paymentId', %s::text, 'traceparent', %s::text)))""",
-                (payment_id, current_parent()))
-    return status
+            """WITH decided AS (
+                 UPDATE ledger_entries SET status=%s, fraud_score=%s,
+                   metadata=metadata || jsonb_strip_nulls(jsonb_build_object('blockReason', %s::text))
+                 WHERE payment_id=%s AND type='payment' AND metadata->>'flow'='v2'
+                   AND status='pending' RETURNING payment_id, status
+               ), queued AS (
+                 INSERT INTO outbox_events(event_type,payload)
+                 SELECT 'charge', jsonb_strip_nulls(jsonb_build_object(
+                   'paymentId', payment_id::text, 'traceparent', %s::text))
+                 FROM decided WHERE status='approved'
+               ) SELECT status FROM decided""",
+            (status, round(fraud_score, 3), reason, payment_id, current_parent()))
+        row = await result.fetchone()
+    return row[0] if row else None
 
 
 async def healthy() -> bool:

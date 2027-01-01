@@ -110,6 +110,33 @@ An older payment may reach the worker after newer payments have already been app
 
 For example, consider two approved $4,000 transfers and a delayed $3,000 request created at noon. With a $10,000 limit, transfers at 11:20 and 12:40 permit the request because no hour contains all three. Transfers at 11:40 and 12:20 cause a block. The worker records `hourly_limit` and leaves the blocked request without a charge job.
 
+### Fraud decision database benchmark
+
+The fraud worker reads a pending payment with a single autocommit query. It releases the connection during scoring. The decision then opens an explicit transaction and acquires the sender wallet lock before the hourly check. These remain separate SQL statements so the check sees the commit that released a contested lock. Only a successful pending-to-approved update supplies a row for the charge outbox insert. The decision, audit event and job roll back together if the insert fails.
+
+Set `TEST_DATABASE_URL` to a disposable database and run `python ai-engine/measure_decision.py` from the repository root. The [benchmark](../ai-engine/measure_decision.py) creates a fresh schema with migrations 003 and 004. Two asynchronous tasks use the worker's database pool with disjoint senders. One warm-up payment per sender precedes 128 measured payments per sender. Each $0.50 transfer stays within the $10,000 hourly limit. A repeated decision must be a no-op. The script checks that each of the 8,256 approvals, including warm-up, has its own pending charge job before dropping the schema.
+
+The measured interval covers the canonical read, fixed approval, hourly check and durable write. It excludes fixture setup, warm-up, the final retry and verification. It does not exercise the model, Redis, a payment provider or settlement. For queue time and end-to-end measurements, use the [cluster drill](cluster.md#reproduce-the-failure-drill).
+
+#### Local comparison
+
+Eight consecutive runs used PostgreSQL 18.6 on one Windows machine with Psycopg 3.2.4 and a loopback connection. Each run had 8,192 timed approvals. To repeat the comparison, copy the same benchmark script into `ai-engine/` in a separate checkout of [the baseline](https://github.com/lcb2024005-rgb/fintech-payment-switch/tree/1a70a7c), use the same Python environment and database, and run the two checkouts in the order below. Each invocation imports its own checkout's database module.
+
+| Run | Version | Elapsed (s) | Decisions/s | Mean lookup (ms) | Mean write including commit (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | 1a70a7c | 26.527 | 308.81 | 1.182 | 5.288 |
+| 2 | Revised | 20.154 | 406.46 | 0.554 | 4.347 |
+| 3 | Revised | 20.466 | 400.28 | 0.556 | 4.439 |
+| 4 | 1a70a7c | 32.085 | 255.32 | 1.481 | 6.350 |
+| 5 | Revised | 30.665 | 267.15 | 0.849 | 6.632 |
+| 6 | 1a70a7c | 20.224 | 405.06 | 0.894 | 4.041 |
+| 7 | 1a70a7c | 19.370 | 422.91 | 0.870 | 3.837 |
+| 8 | Revised | 16.916 | 484.28 | 0.463 | 3.665 |
+
+All eight runs verified exactly one pending charge job per approval. The median of the four lookup means fell from 1.038 ms to 0.555 ms. Median throughput rose from 356.94 to 403.37 decisions/s. The revised path was faster in three of four adjacent pairs. The third pair reversed this trend, so repeat on the intended deployment before estimating capacity. These trials compare both changes together and do not isolate their individual effects.
+
+The database tests also hold a sender lock until another decision is visibly waiting, commit a competing approval and require the waiting decision to block the transfer. A forced outbox insert failure leaves the original payment pending with no extra history. Retrying it concurrently creates a single charge job.
+
 ### Check the decision query
 
 With `TEST_DATABASE_URL` set to a disposable database, run `python -m pytest ai-engine/tests/test_hourly_limit.py -q` and `python ai-engine/measure_hourly_limit.py`. The plan script creates a private schema, loads 50,000 transfers per sender and runs the worker's query with and without the `hourly_sender_payments` index from migration 004. It rolls back the temporary index removal and drops its schema on exit.

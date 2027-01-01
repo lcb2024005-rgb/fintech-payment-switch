@@ -113,3 +113,78 @@ def test_zero_limit_disables_the_window_check(wallet, monkeypatch):
     _, payment = wallet
     monkeypatch.setattr(settings, "hourly_send_limit", Decimal("0"))
     assert decide(payment("0 seconds", 5100), payment("1 minute", 5100)) == ["approved", "approved"]
+
+
+def test_canonical_lookup_returns_to_idle_without_an_explicit_transaction(wallet, monkeypatch):
+    _, payment = wallet
+    candidate = payment("0 seconds", 12)
+    states = []
+    execute = psycopg.AsyncConnection.execute
+
+    async def observe(conn, *args, **kwargs):
+        cursor = await execute(conn, *args, **kwargs)
+        states.append(conn.info.transaction_status)
+        return cursor
+
+    async def lookup():
+        await db.init_pool()
+        try:
+            assert (await db.pending_payment(candidate)).amount == 12
+        finally:
+            await db.close_pool()
+
+    monkeypatch.setattr(psycopg.AsyncConnection, "execute", observe)
+    with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+        runner.run(lookup())
+    assert states == [psycopg.pq.TransactionStatus.IDLE]
+
+
+def test_waiting_approval_sees_commit_that_releases_sender_lock(wallet):
+    conn, payment = wallet
+    earlier, candidate = payment("-10 minutes", 6000), payment("0 seconds", 5000)
+
+    async def run():
+        await db.init_pool()
+        try:
+            with conn.transaction():
+                conn.execute("""SELECT 1 FROM wallets WHERE user_id=(
+                    SELECT sender_id FROM ledger_entries WHERE payment_id=%s) FOR UPDATE""", (candidate,))
+                waiter = asyncio.create_task(db.update_transaction_status(candidate, "approved", 0.1))
+                for _ in range(250):
+                    if conn.execute("""SELECT 1 FROM pg_locks WHERE NOT granted
+                        AND pg_backend_pid() = ANY(pg_blocking_pids(pid)) LIMIT 1""").fetchone():
+                        break
+                    await asyncio.sleep(.02)
+                else:
+                    waiter.cancel()
+                    await asyncio.gather(waiter, return_exceptions=True)
+                    pytest.fail("Decision never waited on the sender wallet")
+                conn.execute("UPDATE ledger_entries SET status='approved', fraud_score=0.1 WHERE payment_id=%s",
+                             (earlier,))
+            assert await asyncio.wait_for(waiter, 5) == "blocked"
+        finally:
+            await db.close_pool()
+
+    with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+        runner.run(run())
+    assert conn.execute("SELECT metadata->>'blockReason' FROM ledger_entries WHERE payment_id=%s",
+                        (candidate,)).fetchone() == ("hourly_limit",)
+
+
+def test_refused_charge_job_rolls_back_the_decision_and_history(wallet):
+    conn, payment = wallet
+    candidate = payment("0 seconds", 12)
+    conn.execute(sql.SQL("""ALTER TABLE outbox_events ADD CONSTRAINT reject_charge
+        CHECK (event_type <> 'charge' OR payload->>'paymentId' <> {})""").format(sql.Literal(candidate)))
+    try:
+        with pytest.raises(psycopg.errors.CheckViolation):
+            decide(candidate)
+        assert conn.execute("SELECT status, fraud_score FROM ledger_entries WHERE payment_id=%s",
+                            (candidate,)).fetchone() == ("pending", None)
+        assert conn.execute("SELECT status FROM payment_events WHERE payment_id=%s",
+                            (candidate,)).fetchall() == [("pending",)]
+    finally:
+        conn.execute("ALTER TABLE outbox_events DROP CONSTRAINT reject_charge")
+    assert decide(candidate, candidate).count("approved") == 1
+    assert conn.execute("SELECT count(*) FROM outbox_events WHERE event_type='charge' AND payload->>'paymentId'=%s",
+                        (candidate,)).fetchone() == (1,)
