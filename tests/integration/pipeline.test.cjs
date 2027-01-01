@@ -42,6 +42,63 @@ const app = gateway('./src/app');
 const request = gateway('supertest');
 const stripe = gateway('./src/config/stripe');
 
+// The isolated schema names both streams. Test their backlog before starting real consumers.
+async function inspectBacklog() {
+  const {snapshot} = gateway('./src/services/operations');
+  const metrics = async () => (await request(app).get('/metrics').expect(200)).text;
+  const fraud = process.env.FRAUD_STREAM_NAME, ledgerStream = process.env.LEDGER_STREAM_NAME;
+  const keys = [fraud,ledgerStream,fraud+':heartbeat',ledgerStream+':heartbeat'];
+  assert.ok(keys.every(key=>key.startsWith(schema+':')));
+  const empty = {entries:0,oldestSeconds:0};
+  assert.deepEqual((await snapshot()).streamBacklog,{fraud:empty,ledger:empty});
+  const [seconds] = await redis.time();
+  const old = (Number(seconds)-95)*1000+'-0';
+  const privateValue = randomUUID();
+  try {
+    await redis.set(fraud+':heartbeat','1','EX',45);
+    await redis.set(ledgerStream+':heartbeat','1','EX',45);
+    await redis.xadd(fraud,old,'payment_id',privateValue);
+    await redis.xadd(fraud,'*','payment_id',randomUUID());
+    await redis.xgroup('CREATE',fraud,'backlog','0');
+    await redis.xreadgroup('GROUP','backlog','paused','COUNT',1,'STREAMS',fraud,'>');
+    const health = await snapshot();
+    assert.deepEqual(health.workers,{fraud:true,ledger:true});
+    assert.equal(health.lag,0);
+    assert.equal(health.streamBacklog.fraud.entries,2);
+    assert.ok(health.streamBacklog.fraud.oldestSeconds>=95);
+    assert.deepEqual(health.streamBacklog.ledger,empty);
+    assert.match(health.alerts.join(' '),/fraud.*seconds/);
+    const waiting = await metrics();
+    assert.match(waiting,/payment_stream_entries\{worker="fraud"\} 2\n/);
+    assert.match(waiting,/payment_stream_oldest_seconds\{worker="fraud"\} [1-9]\d+\n/);
+    assert.match(waiting,/payment_stream_oldest_seconds\{worker="ledger"\} 0\n/);
+    for (const value of [privateValue,old,schema]) assert.ok(!waiting.includes(value));
+    assert.equal((await redis.xpending(fraud,'backlog'))[0],1);
+    assert.equal(await redis.xack(fraud,'backlog',old),1);
+    assert.equal(await redis.xdel(fraud,old),1);
+    assert.deepEqual((await snapshot()).alerts,[]);
+    // A bad stream must not look empty or conceal the other consumer's readings.
+    await redis.set(fraud,'wrong-type');
+    await redis.xadd(ledgerStream,old,'payment_id',privateValue);
+    const partial = await snapshot();
+    assert.equal(partial.streamBacklog.fraud,null);
+    assert.ok(partial.streamBacklog.ledger.oldestSeconds>=95);
+    assert.deepEqual(partial.workers,{fraud:true,ledger:true});
+    const unknown = await metrics();
+    assert.match(unknown,/payment_stream_oldest_seconds\{worker="fraud"\} Na[nN]\n/);
+    assert.match(unknown,/payment_stream_entries\{worker="fraud"\} Na[nN]\n/);
+    assert.match(unknown,/payment_stream_entries\{worker="ledger"\} 1\n/);
+    assert.match(unknown,/payment_redis_up 0\n/);
+    await redis.del(fraud,ledgerStream);
+    const drained = await metrics();
+    assert.match(drained,/payment_redis_up 1\n/);
+    assert.match(drained,/payment_stream_entries\{worker="fraud"\} 0\n/);
+    assert.match(drained,/payment_stream_oldest_seconds\{worker="ledger"\} 0\n/);
+  } finally {
+    await redis.del(...keys);
+  }
+}
+
 // Stop between publication and processing, with the delivery already pending.
 // Delete only this test's stream, including its consumer group and pending list.
 async function loseAndRecover(t, stream, group, event, paymentId, expectedState) {
@@ -100,6 +157,7 @@ test('HTTP → fraud worker → provider → ledger, with approved and blocked p
     await pool.query(fs.readFileSync(path.join(root,'scripts/init.sql'),'utf8'));
     await pool.query(fs.readFileSync(path.join(root,'scripts/migrations/003_operations.sql'),'utf8'));
     await pool.query(fs.readFileSync(path.join(root,'scripts/migrations/004_recovery.sql'),'utf8'));
+    await t.test('stream backlog covers unread and claimed work without mutating it',inspectBacklog);
     for (const id of [sender,recipient]) {
       await pool.query("INSERT INTO users(id,email,password_hash) VALUES($1,$2,'unused')",[id,id+'@example.test']);
       await pool.query('INSERT INTO wallets(user_id,balance) VALUES($1,$2)',[id,id===sender?11000:0]);

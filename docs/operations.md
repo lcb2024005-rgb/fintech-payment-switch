@@ -63,6 +63,7 @@ The Operations tab refreshes every 15 seconds while visible. [Prometheus alerts]
 | Dispatcher unavailable for 30 seconds | Check [individual dispatch replicas](#dispatcher-readiness) in Prometheus, including when the queue is idle. |
 | Transfer or refund outstanding over 15 minutes | Check the stalled queue, provider and outbox. Compare the existing provider reference before taking action. |
 | Dispatch over 60 seconds late for two minutes | Check the [dispatch lane](#dispatch-lag) in the alert and inspect the affected worker. |
+| Redis stream entry over 30 seconds old for one minute | Check the [consumer backlog](#consumer-backlog) even when the worker heartbeat is current. |
 | Quarantined jobs or dead letters | Inspect durable evidence and resolve the cause before any replay. Recording a review leaves the alert active. |
 | Redis or a scrape target unavailable | Restore connectivity and confirm the heartbeat and collection timestamps recover. |
 
@@ -105,6 +106,18 @@ Compose keeps port 3010 inside the container network. Prometheus refreshes DNS r
 3. `PaymentDispatcherUnavailable` fires after 30 seconds with no ready replica, including when discovery returns no targets. Check `docker compose ps`, worker logs and DNS. Restore capacity and verify that `payment_dispatcher_available` returns to one. Let the worker retry a leased charge with its original key.
 
 Scaling down removes a target from discovery. The rules cannot detect a missing replica count while a healthy replica remains. A ready poll loop also cannot prove a provider accepted a payment. Check dispatch lag and reconciliation separately.
+
+## Consumer backlog
+
+An active consumer can fall behind even when every publication runs on time. In the [8,192-transfer drill](https://github.com/lcb2024005-rgb/fintech-payment-switch/actions/runs/53092572429/job/164407271076), the average fraud delivery waited 30.65 seconds between publication and handling. The average model or rules evaluation took 0.114 ms. Decision histograms only update when work finishes.
+
+`GET /api/v1/admin/summary` reports `health.streamBacklog.fraud` and `health.streamBacklog.ledger`. Each contains `entries` and `oldestSeconds`. Operations displays a warning as soon as either oldest entry exceeds 30 seconds. Prometheus exposes `payment_stream_entries` and `payment_stream_oldest_seconds` with a fixed `worker` label. The `PaymentStreamBacklog` warning requires a full minute above 30 seconds. It combines scrapes of the same stream across gateway instances.
+
+Each stream has one consumer group. Workers acknowledge and delete finalized entries together. Both unread and in-flight messages count, including entries waiting for a retry. Each probe reads the length, at most one entry and the Redis clock atomically. Only the count and age leave Redis. Missing or drained streams report zeros. A read error returns `null` for that queue, emits non-numeric gauges and drops `payment_redis_up` to zero. Check the other queue and heartbeats separately.
+
+1. Compare depth with age. A growing count and age suggest insufficient consumption. High age with a shrinking count can indicate a single stuck or repeatedly reclaimed entry. Check the consumer group's pending count and worker logs.
+2. For fraud, compare [queue and decision time](#fraud-decision-latency). For the ledger, check database availability and [delivery recovery](#settlement-recovery-after-redis-interruptions). Verify that age drops and entries drain before clearing an incident.
+3. The stream ID gives the age of this publication. Republication starts a new clock, a future ID reports zero until the clock catches up, and loss of the stream removes the measurement. Keep checking dispatch lag, open reservations and reconciliation. Never delete or acknowledge entries to silence an alert.
 
 ## Fraud decision latency
 

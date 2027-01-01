@@ -38,6 +38,8 @@ const stalled = gauge('payment_stalled_total_current', 'Open payments or refunds
 const failed = gauge('payment_quarantined_jobs', 'Quarantined outbox jobs');
 const dead = gauge('payment_dead_letters', 'Messages in dead-letter streams');
 const workers = gauge('payment_worker_up', 'Consumer heartbeat present in the last 45 seconds', ['worker']);
+const entries = gauge('payment_stream_entries', 'Unread and in-flight stream entries', ['worker']);
+const oldest = gauge('payment_stream_oldest_seconds', 'Seconds since publication of the oldest remaining stream entry', ['worker']);
 const redisUp = gauge('payment_redis_up', 'Redis operational signals available');
 
 register.registerMetric(new client.Gauge({
@@ -94,6 +96,10 @@ router.get('/metrics', async (req, res, next) => {
     dead.set(health.deadLetters ?? NaN);
     redisUp.set(Number(health.redis));
     for (const [worker, up] of Object.entries(health.workers)) workers.set({ worker }, Number(up));
+    for (const [worker, queue] of Object.entries(health.streamBacklog)) {
+      entries.set({ worker }, queue?.entries ?? NaN);
+      oldest.set({ worker }, queue?.oldestSeconds ?? NaN);
+    }
     const output = await register.metrics();
     res.set('Content-Type', register.contentType);
     res.end(output);

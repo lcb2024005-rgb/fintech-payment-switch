@@ -17,7 +17,7 @@ const { reconcile } = gateway('./src/services/reconcile');
 const request = gateway('supertest');
 const stripe = gateway('./src/config/stripe');
 const jwt = gateway('jsonwebtoken');
-const redis = { get: async () => null, xlen: async () => 0, xadd: async () => 'ok' };
+const redis = { get: async () => null, xlen: async () => 0, xadd: async () => 'ok', eval: async () => [0,0] };
 require.cache[gateway.resolve('./src/config/redis')] = { exports: { redis, healthCheck: async () => true } };
 const app = gateway('./src/app');
 const { processBatch } = gateway('./src/services/outboxDispatcher');
@@ -67,6 +67,26 @@ after(async () => {
   await ledger.close();
   await run('DROP SCHEMA IF EXISTS '+schema+' CASCADE');
   await pool.end();
+});
+
+test('the operator sees published work waiting for a healthy consumer independently of dispatch', async t => {
+  const summary = async () => (await get(operator,'admin/summary').expect(200)).body.health;
+  t.mock.method(redis,'get',async key => key.endsWith(':heartbeat') ? '1' : null);
+  let ledgerAge = 31;
+  t.mock.method(redis,'eval',async (_script,keys,stream)=>{
+    assert.equal(keys,1);
+    return stream === (process.env.LEDGER_STREAM_NAME || 'ledger:settlements') ? [2,ledgerAge] : [5,30];
+  });
+  const waiting = await summary();
+  assert.equal(waiting.lag,0);
+  assert.deepEqual(waiting.workers,{fraud:true,ledger:true});
+  assert.deepEqual(waiting.streamBacklog,{
+    fraud:{entries:5,oldestSeconds:30},ledger:{entries:2,oldestSeconds:31},
+  });
+  assert.equal(waiting.alerts.length,1);
+  assert.match(waiting.alerts[0],/ledger.*31 seconds/);
+  ledgerAge = 30;
+  assert.deepEqual((await summary()).alerts,[]);
 });
 
 test('dispatch lag identifies overdue provider jobs and stream publications independently', async t => {

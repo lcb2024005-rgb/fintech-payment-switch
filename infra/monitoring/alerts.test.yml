@@ -2,6 +2,41 @@ rule_files:
   - payment-alerts.yml
 evaluation_interval: 15s
 tests:
+  # A responsive consumer can still fall behind. Two gateways see the same stream.
+  - interval: 15s
+    input_series:
+      - series: 'payment_worker_up{worker="fraud"}'
+        values: '1+0x9'
+      - series: 'payment_outbox_lane_oldest_due_seconds{lane="streams"}'
+        values: '0+0x9'
+      - series: 'payment_stream_oldest_seconds{worker="fraud",instance="a"}'
+        values: '30 31 46 61 76 91 0 0 0 0'
+      - series: 'payment_stream_oldest_seconds{worker="fraud",instance="b"}'
+        values: '30 31 46 61 76 91 0 0 0 0'
+      - series: 'payment_stream_oldest_seconds{worker="ledger",instance="a"}'
+        values: '45 0 0 31 46 61 76 91 106 NaN'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PaymentStreamBacklog
+        exp_alerts: []
+      - eval_time: 1m15s
+        alertname: PaymentStreamBacklog
+        exp_alerts:
+          - exp_labels: {worker: fraud, severity: warning}
+            exp_annotations:
+              summary: Oldest fraud stream entry has exceeded 30 seconds for a minute
+      - eval_time: 1m30s
+        alertname: PaymentStreamBacklog
+        exp_alerts: []
+      - eval_time: 1m45s
+        alertname: PaymentStreamBacklog
+        exp_alerts:
+          - exp_labels: {worker: ledger, severity: warning}
+            exp_annotations:
+              summary: Oldest ledger stream entry has exceeded 30 seconds for a minute
+      - eval_time: 2m15s
+        alertname: PaymentStreamBacklog
+        exp_alerts: []
   - interval: 15s
     input_series:
       - series: 'payment_worker_up{worker="ledger"}'
