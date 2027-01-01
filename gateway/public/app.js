@@ -278,6 +278,36 @@ function transfer(sending, draft = {}) {
   }
 }
 
+// The rate limiter runs before the gateway can look up a previous commit.
+// Keep the original key and body until the user can retry or check history.
+function offerWriteRetry(err, button, error) {
+  const throttled = err.status === 429;
+  if (err.status && err.status < 500 && !throttled && err.status !== 408) return false;
+  const enable = () => {
+    button.textContent = 'Retry';
+    button.disabled = false;
+    error.textContent = 'Confirmation unavailable. Retry here with the same request or check your history.';
+  };
+  if (throttled) {
+    const seconds = Number(err.retryAfter);
+    const wait = Number.isSafeInteger(seconds) && seconds > 0 && seconds <= 86400 ? seconds : 60;
+    const deadline = performance.now() + wait * 1000;
+    button.disabled = true;
+    error.textContent = 'Too many attempts. Wait to retry this request or check your history.';
+    const countdown = () => {
+      if (!button.isConnected || !dialog.open) return;
+      const left = deadline - performance.now();
+      if (left <= 0) return enable();
+      button.textContent = 'Retry in ' + Math.ceil(left / 1000) + 's';
+      setTimeout(countdown, Math.min(1000, Math.ceil(left)));
+    };
+    countdown();
+  } else {
+    enable();
+  }
+  return true;
+}
+
 function review(body) {
   const id = body.recipientId;
   const title = id ? 'Review payment' : 'Review top-up';
@@ -295,7 +325,7 @@ function review(body) {
   edit.onclick = () => transfer(!!id, body);
   const request = { body, key: crypto.randomUUID() };
   confirm.onclick = async () => {
-    if (busy) return;
+    if (busy || confirm.disabled) return;
     busy = confirm.disabled = edit.disabled = true;
     confirm.textContent = 'Submitting…';
     dialog.querySelector('.error').textContent = '';
@@ -310,12 +340,11 @@ function review(body) {
       load();
     } catch (err) {
       if (err.status === 401) return account(true, 'Session expired. Check your history after signing in.');
-      const unknown = !err.status || err.status >= 500;
-      dialog.querySelector('.error').textContent = unknown ?
-        'Confirmation unavailable. Retry here with the same request, or check history before sending again.' : err.message;
+      const error = dialog.querySelector('.error');
+      if (offerWriteRetry(err, confirm, error)) return;
+      error.textContent = err.message;
       confirm.textContent = 'Retry';
-      confirm.disabled = false;
-      edit.disabled = unknown;
+      confirm.disabled = edit.disabled = false;
     } finally { busy = false; }
   };
 }

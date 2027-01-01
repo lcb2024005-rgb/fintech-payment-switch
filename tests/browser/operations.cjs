@@ -4,6 +4,7 @@ const { randomUUID } = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
+const { isDeepStrictEqual } = require('node:util');
 const root = path.resolve(__dirname, '../..');
 const gateway = require('node:module').createRequire(path.join(root, 'gateway/package.json'));
 const schema = 'browser_' + randomUUID().replaceAll('-', '');
@@ -85,7 +86,51 @@ async function check() {
       return res.json();
     };
     await post('wallets/'+payer.user.id+'/topup',{amount:'50.00'});
-    const { payment } = await post('payments',{recipientId:merchant.user.id,amount:'50.00'});
+    await login(payer);
+    // The gateway commits. Its acknowledgement is lost, then the automatic
+    // retry is throttled before the idempotency lookup can resolve the write.
+    const writes = [];
+    let accepted;
+    const throttled = route => route.fulfill({status:429,headers:{'Retry-After':'2'},
+      json:{error:'Too Many Requests',retryAfter:2}});
+    await page.route('**/api/v1/payments',async route=>{
+      const req = route.request();
+      if (req.method()!=='POST') return route.continue();
+      writes.push({key:req.headers()['idempotency-key'],body:req.postData(),at:performance.now()});
+      if (writes.length===1) {
+        const reply = await route.fetch();
+        if (reply.status()!==201) return route.fulfill({response:reply});
+        accepted = await reply.json();
+        return route.fulfill({status:503,headers:{'Retry-After':'1'},json:{code:'DATABASE_UNAVAILABLE'}});
+      }
+      if (writes.length===2) return throttled(route);
+      return route.continue();
+    });
+    await click('[data-action=send]');
+    await fill('recipientId',merchant.user.id);
+    await fill('amount','50.00');
+    await click('dialog form .primary');
+    await click('#confirm');
+    await page.getByText(/Too many attempts/).waitFor();
+    assert.ok(await page.locator('#edit').isDisabled(),'A throttled retry must not allow a fresh payment key');
+    assert.ok(await page.locator('#confirm').isDisabled(),'Respect Retry-After');
+    assert.match(await page.locator('#confirm').innerText(),/^Retry in [12]s$/);
+    await page.locator('#confirm:enabled').waitFor();
+    assert.equal(writes.length,2,'Retry after throttling must be manual');
+    const replay = page.waitForResponse(r=>r.url()===url+'api/v1/payments' && r.request().method()==='POST');
+    await click('#confirm');
+    const recovered = await replay;
+    assert.equal(recovered.status(),201);
+    assert.ok(isDeepStrictEqual(accepted,await recovered.json()),'The retry changed the accepted payment');
+    const {payment} = accepted;
+    assert.ok(writes.length===3 && writes[0].key && writes.every(w=>w.key===writes[0].key && w.body===writes[0].body));
+    assert.ok(writes[2].at-writes[1].at>=2000,'Manual retry reached the gateway too soon');
+    await wait('#detail .badge.open');
+    await close();
+    await page.unroute('**/api/v1/payments');
+    assert.equal((await pool.query("SELECT 1 FROM ledger_entries WHERE type='payment'")).rowCount,1);
+    assert.equal((await pool.query("SELECT 1 FROM outbox_events WHERE event_type='fraud_check'")).rowCount,1);
+    console.log('Lost payment acknowledgement, rate-limited retry and same-key recovery passed');
     await pool.query("UPDATE ledger_entries SET status='approved',fraud_score=0 WHERE payment_id=$1",[payment.id]);
     await gateway('./src/services/charge').charge(payment.id);
     await ledger.settle({payment_id:payment.id});
@@ -100,11 +145,13 @@ async function check() {
     await click('.item');
     await click('[data-case-action=refunds]');
     // A lost reply is retried unchanged. Once the gateway rejects it, edits must be sent.
-    const attempts = [];
+    const attempts = [], keys = [];
     await page.route('**/refunds', route => {
       attempts.push(JSON.parse(route.request().postData()).amount);
+      keys.push(route.request().headers()['idempotency-key']);
       if (attempts.length === 1) return route.abort();
-      if (attempts.length === 2) return route.fulfill({status:422,json:{error:'Insufficient available funds for refund'}});
+      if (attempts.length === 2) return throttled(route);
+      if (attempts.length === 3) return route.fulfill({status:422,json:{error:'Insufficient available funds for refund'}});
       return route.continue();
     });
     await fill('amount','20.00');
@@ -112,11 +159,19 @@ async function check() {
     await click('dialog form .primary');
     await page.getByText(/Confirmation unavailable/).waitFor();
     await click('dialog form .primary');
+    await page.getByText(/Too many attempts/).waitFor();
+    assert.equal(await page.locator('dialog input[name=amount]').isEditable(),false);
+    assert.ok(await page.locator('dialog form .primary').isDisabled());
+    await page.locator('dialog form').evaluate(form=>form.requestSubmit());
+    await page.locator('dialog form .primary:enabled').waitFor();
+    assert.equal(attempts.length,2);
+    await click('dialog form .primary');
     await page.getByText(/Insufficient available funds/).waitFor();
     await fill('amount','10.25');
     await click('dialog form .primary');
     await wait('#detail .badge.open');
-    assert.deepEqual(attempts,['20.00','20.00','10.25']);
+    assert.deepEqual(attempts,['20.00','20.00','20.00','10.25']);
+    assert.ok(keys[0] && keys[0]===keys[1] && keys[1]===keys[2] && keys[3] && keys[3]!==keys[2]);
     await settleRefund();
     await wait('#detail .badge.posted');
     await close();

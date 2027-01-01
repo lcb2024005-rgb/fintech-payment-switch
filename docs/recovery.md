@@ -26,6 +26,14 @@ The [wallet](../gateway/public/client.js) automatically retries a keyed write at
 
 The [integration tests](../tests/integration/recovery.test.cjs) disconnect a real client while it waits for a wallet lock. A separate test lets PostgreSQL commit, then simulates losing the acknowledgement. Six retries must recover the stored response and leave one reservation and one fraud job. The [Kubernetes drill](cluster.md#client-retries-during-primary-replacement) also probes the gateway while replacing the primary.
 
+### When a retry is rate limited
+
+The gateway can return HTTP `429` before checking an idempotency key. An earlier attempt may already have committed. Keep the confirmation window open. The wallet keeps the key and request body together, disables edits, and shows a countdown using the gateway's `Retry-After` value in seconds. When the countdown ends, choose **Retry** to check the original request. The timer never submits anything. The same protection applies to refunds and dispute actions.
+
+A network failure or HTTP `408` also keeps the request available for manual retry. After a definitive rejection such as insufficient available funds, the form allows corrections. If you close the window or reload, check your history before creating a new request. The browser keeps the pending key in memory only.
+
+The [Chrome test](../tests/browser/operations.cjs) posts a simulated payment to the gateway and lets PostgreSQL commit it. It substitutes a database outage response for the first acknowledgement and a two-second rate limit for the automatic retry. A manual retry must recover the complete original response with one payment and one fraud job. A separate refund scenario checks that a form submission cannot bypass the wait and an edit after rejection gets a fresh key.
+
 ### Retry pressure test
 
 The [recovery suite](../tests/integration/recovery.test.cjs) starts two Node worker threads with independent controller instances and two-connection PostgreSQL pools. Each submits 32 copies of the same payment in one burst. The table counts transaction checkouts after authentication, excluding HTTP and authentication queries.

@@ -126,7 +126,7 @@ function caseForm(p, action) {
     const submit = form.querySelector('button.primary');
     const error = form.querySelector('.error');
     const send = async () => {
-      if (busy) return;
+      if (busy || submit.disabled) return;
       busy = submit.disabled = true;
       submit.textContent = 'Submitting…';
       for (const input of form.querySelectorAll('input,textarea')) input.readOnly = true;
@@ -142,10 +142,7 @@ function caseForm(p, action) {
         }
       } catch (err) {
         if (err.status === 401) return account(true, 'Session expired. Check history after signing in.');
-        if (!err.status || err.status >= 500) {
-          error.textContent = 'Confirmation unavailable. Retry the same request here, or check history.';
-          submit.textContent = 'Retry';
-          submit.disabled = false;
+        if (offerWriteRetry(err, submit, error)) {
           form.onsubmit = e => { e.preventDefault(); send(); };
         } else {
           error.textContent = err.message;
