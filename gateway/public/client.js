@@ -27,7 +27,9 @@ class Gateway {
     if (!res.ok) {
       const message = res.status === 429 ? 'Too many attempts. Try again in a minute.' :
         data.message || data.error || 'The request failed.';
-      throw Object.assign(new Error(message), { status: res.status });
+      throw Object.assign(new Error(message), {
+        status: res.status, code: data.code, retryAfter: res.headers?.get('Retry-After')
+      });
     }
     return data;
   }
@@ -45,19 +47,30 @@ class Gateway {
   }
 
   async api(path, body, key) {
-    const token = this.token;
-    try {
-      return await Gateway.request(path, body, token, key);
-    } catch (err) {
-      if (err.status !== 401) throw err;
-      // Concurrent readers share one rotation. A late 401 may refer to the old token.
-      if (this.token === token) {
-        this.rotation ??= Gateway.request('/auth/refresh', { refreshToken: this.refreshToken })
-          .then(({ token, refreshToken }) => Object.assign(this, { token, refreshToken }))
-          .finally(() => { this.rotation = null; });
-        await this.rotation;
+    // Keep the original payload and a single retry budget across token rotation.
+    const payload = key ? structuredClone(body) : body;
+    let rotated = false, retries = 0;
+    for (;;) {
+      const token = this.token;
+      try {
+        return await Gateway.request(path, payload, token, key);
+      } catch (err) {
+        if (key && payload && err.status === 503 && err.code === 'DATABASE_UNAVAILABLE' &&
+            err.retryAfter === '1' && retries < 2) {
+          const delay = 1000 * ++retries + Math.floor(Math.random() * 250);
+          await new Promise(resolve => setTimeout(resolve, delay));
+          continue;
+        }
+        if (err.status !== 401 || rotated) throw err;
+        rotated = true;
+        // Concurrent readers share one rotation. A late 401 may refer to the old token.
+        if (this.token === token) {
+          this.rotation ??= Gateway.request('/auth/refresh', { refreshToken: this.refreshToken })
+            .then(({ token, refreshToken }) => Object.assign(this, { token, refreshToken }))
+            .finally(() => { this.rotation = null; });
+          await this.rotation;
+        }
       }
-      return Gateway.request(path, body, this.token, key);
     }
   }
 

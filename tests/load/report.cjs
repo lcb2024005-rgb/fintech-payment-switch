@@ -42,7 +42,8 @@ console.log();
 console.log(`During primary replacement, ${replay.matched} of ${replay.attempts} attempts returned the exact original response. `+
   `There were ${replay.serverErrors} HTTP 5xx responses, ${replay.timeouts} timeouts and ${replay.networkErrors} network errors. `+
   `The longest gap between successful replies was ${replay.maxSuccessGapMs} ms. `+
-  `The client waited ${replay.intervalMs} ms between attempts and used a ${replay.requestTimeoutMs} ms timeout. `+
+  `Of the 5xx replies, ${replay.databaseUnavailable} indicated a database outage with a one-second retry delay. `+
+  `The client otherwise waited ${replay.intervalMs} ms between attempts and used a ${replay.requestTimeoutMs} ms timeout. `+
   `It verified ${replay.consecutiveAfterPromotion} consecutive matches after observing the new primary.`);
 console.log();
 console.log('The three k3d nodes share one runner. Timings include queue delays. '+

@@ -11,7 +11,7 @@ function trial(replies,after) {
   return probe({
     expected,token:'test-token',
     now:()=>clock,
-    pause:async ms=>{assert.equal(ms,500);clock+=ms;},
+    pause:async ms=>{assert.ok(ms===500 || ms===1000);clock+=ms;},
     promoted:()=>calls>=after,
     onReady:()=>{ assert.equal(calls,1); ready++; },
     request:async (url,init)=>{
@@ -35,8 +35,19 @@ function trial(replies,after) {
 test('measure gaps between completed replies and restart the recovery streak after a failure',async()=>{
   const result = await trial([ok,()=>new Response('',{status:503}),'timeout','disconnect',ok,ok,
     ()=>new Response('',{status:500}),ok,ok,ok],4);
-  assert.deepEqual(result,{attempts:10,matched:6,serverErrors:2,timeouts:1,networkErrors:1,
+  assert.deepEqual(result,{attempts:10,matched:6,serverErrors:2,databaseUnavailable:0,timeouts:1,networkErrors:1,
     maxSuccessGapMs:4075,intervalMs:500,requestTimeoutMs:2000,consecutiveAfterPromotion:3});
+});
+
+test('count explicit database outages within 5xx responses and honor the retry delay', async()=>{
+  const unavailable = delay=>()=>Response.json({code:'DATABASE_UNAVAILABLE'},
+    {status:503,headers:{'Retry-After':delay}});
+  const result = await trial([ok,unavailable('1'),ok,ok,ok],2);
+  assert.equal(result.serverErrors,1);
+  assert.equal(result.databaseUnavailable,1);
+  assert.equal(result.maxSuccessGapMs,1550);
+  assert.deepEqual(readStats('READY\n'+JSON.stringify(result)),result);
+  await assert.rejects(trial([ok,unavailable('0')],2),/Retry-After/);
 });
 
 test('wait for the promotion signal even if every request succeeds and bound the wait', async()=>{
@@ -64,7 +75,7 @@ test('only publish complete numeric results and never copy unexpected pod output
   const log = fields=>'READY\n'+JSON.stringify({...stats,...fields})+'\n';
   assert.deepEqual(readStats(log({})),stats);
   for (const fields of [{token:'private'},{matched:3},{consecutiveAfterPromotion:2},
-    {networkErrors:-1,timeouts:1},{maxSuccessGapMs:null},{attempts:'4'}]) {
+    {networkErrors:-1,timeouts:1},{maxSuccessGapMs:null},{attempts:'4'},{databaseUnavailable:1}]) {
     assert.throws(()=>readStats(log(fields)),/Invalid promotion/);
   }
   for (const output of ['READY\n','READY\nprivate',log({})+'private','private\n'+log({})]) {

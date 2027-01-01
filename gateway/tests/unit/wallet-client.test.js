@@ -35,6 +35,55 @@ test('parallel 401s rotate once and preserve the original payment and key', asyn
   }
 });
 
+const outage = () => ({...response(503,{code:'DATABASE_UNAVAILABLE'}),
+  headers:{get:name=>name.toLowerCase()==='retry-after' ? '1' : null}});
+
+test('a keyed write backs off across a database outage, preserving the request even through token rotation', async()=>{
+  const delays = [];
+  const body = {recipientId:webcrypto.randomUUID(),amount:'2.34'};
+  const original = JSON.stringify(body);
+  const fetch = jest.fn()
+    .mockResolvedValueOnce(outage())
+    .mockResolvedValueOnce(response(401,{}))
+    .mockResolvedValueOnce(response(200,{token:'new',refreshToken:'rotated'}))
+    .mockResolvedValueOnce(outage())
+    .mockResolvedValueOnce(response(201,{payment:{id:'original'}}));
+  const Gateway = load('client.js','Gateway',{fetch,setTimeout:(resume,ms)=>{delays.push(ms);resume();}});
+  const api = new Gateway({token:'old',refreshToken:'one'});
+  const pending = api.submit({body,key:'unique'});
+  body.amount = '5.00';
+  expect((await pending).payment.id).toBe('original');
+  expect(delays).toHaveLength(2);
+  delays.forEach((ms,i)=>{
+    expect(ms).toBeGreaterThanOrEqual((i+1)*1000);
+    expect(ms).toBeLessThan((i+1)*1000+250);
+  });
+  const writes = fetch.mock.calls.filter(([path])=>path.endsWith('/payments')).map(([,init])=>init);
+  expect(writes.map(init=>init.headers.Authorization)).toEqual(['Bearer old','Bearer old','Bearer new','Bearer new']);
+  for (const init of writes) {
+    expect(init.body).toBe(original);
+    expect(init.headers['Idempotency-Key']).toBe('unique');
+  }
+});
+
+test('stop after two outage retries and never replay an unkeyed write, conflict or generic failure', async()=>{
+  const fetch = jest.fn().mockImplementation(async()=>outage());
+  const Gateway = load('client.js','Gateway',{fetch,setTimeout:resume=>resume()});
+  const api = new Gateway({token:'session'});
+  const body={recipientId:webcrypto.randomUUID(),amount:'2.34'};
+  await expect(api.submit({body,key:'once'})).rejects.toMatchObject({status:503});
+  expect(fetch).toHaveBeenCalledTimes(3);
+  fetch.mockClear();
+  await expect(api.submit({body})).rejects.toMatchObject({status:503});
+  expect(fetch).toHaveBeenCalledTimes(1);
+  for (const result of [response(409,{}),response(500,{}),response(503,{}),
+    {...outage(),headers:{get:()=>null}},{...outage(),headers:{get:()=>'45'}}]) {
+    fetch.mockClear().mockResolvedValue(result);
+    await expect(api.submit({body,key:'once'})).rejects.toMatchObject({status:result.status});
+    expect(fetch).toHaveBeenCalledTimes(1);
+  }
+});
+
 test('demo reserves exactly once, releases on settlement and never contacts the API', async () => {
   let settle;
   const Demo = load('demo.js', 'Demo', { setTimeout: fn => { settle = fn; } });

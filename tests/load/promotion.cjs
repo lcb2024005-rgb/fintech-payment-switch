@@ -2,7 +2,7 @@
 const { isDeepStrictEqual } = require('node:util');
 const { setTimeout: sleep } = require('node:timers/promises');
 const fs = require('node:fs');
-const initial = {attempts:0,matched:0,serverErrors:0,timeouts:0,networkErrors:0,
+const initial = {attempts:0,matched:0,serverErrors:0,databaseUnavailable:0,timeouts:0,networkErrors:0,
   maxSuccessGapMs:0,intervalMs:500,requestTimeoutMs:2000,consecutiveAfterPromotion:0};
 
 // The runner only accepts the two expected lines and numeric aggregates from the pod.
@@ -17,7 +17,7 @@ function readStats(output) {
     if (!Number.isFinite(value) || value<0 || (key!=='maxSuccessGapMs' && !Number.isSafeInteger(value))) throw invalid;
   }
   if (stats.attempts!==stats.matched+stats.serverErrors+stats.timeouts+stats.networkErrors ||
-      stats.consecutiveAfterPromotion!==3 || stats.matched<4) throw invalid;
+      stats.databaseUnavailable>stats.serverErrors || stats.consecutiveAfterPromotion!==3 || stats.matched<4) throw invalid;
   return stats;
 }
 
@@ -31,6 +31,14 @@ async function attempt(request, options, expected, timeoutMs) {
     if (signal.aborted || error.name==='TimeoutError') return 'timeouts';
     if (error instanceof TypeError && error.cause) return 'networkErrors';
     throw error;
+  }
+  if (response.status===503) {
+    let body;
+    try { body=JSON.parse(text); } catch { return 'serverErrors'; }
+    if (body?.code==='DATABASE_UNAVAILABLE') {
+      if (response.headers.get('Retry-After')!=='1') throw Error('Unexpected database Retry-After');
+      return 'databaseUnavailable';
+    }
   }
   if (response.status>=500) return 'serverErrors';
   if (response.status!==201) throw Error('Unexpected replay status '+response.status);
@@ -58,6 +66,7 @@ async function probe({expected,token,promoted,onReady,request=fetch,now=()=>perf
     const finished = now();
     stats.attempts++;
     stats[outcome]++;
+    if (outcome==='databaseUnavailable') stats.serverErrors++;
     if (stats.attempts===1) {
       if (outcome!=='matched' || after) throw Error('Unhealthy replay baseline');
       onReady();
@@ -73,7 +82,7 @@ async function probe({expected,token,promoted,onReady,request=fetch,now=()=>perf
       stats.maxSuccessGapMs = +stats.maxSuccessGapMs.toFixed(2);
       return stats;
     }
-    await pause(stats.intervalMs);
+    await pause(outcome==='databaseUnavailable' ? 1000 : stats.intervalMs);
   }
   throw Error('Promotion replay exceeded deadline');
 }

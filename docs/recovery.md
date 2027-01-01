@@ -10,6 +10,22 @@ Every request goes through authentication and validation. On a single gateway, o
 
 Each replica has its own in-memory map. The unique key in PostgreSQL still serializes competing claims across replicas. The response, reservation and fraud job commit together. Changing the payload or resource for a committed key returns `409`. A transaction whose rollback fails loses its pool connection so the next request cannot inherit its state.
 
+### During database failover
+
+If PostgreSQL disconnects while accepting a payment, the gateway can lose the acknowledgement after a successful commit. It discards the failed connection. It leaves the retry decision to the client so it can reuse the original key. The [database adapter](../gateway/src/config/database.js) distinguishes known connection, startup and capacity errors from SQL mistakes. A recognized outage returns HTTP `503`, `Retry-After: 1` and `Cache-Control: no-store`. A keyed payment receives this body.
+
+```json
+{
+  "error": "Service Unavailable",
+  "code": "DATABASE_UNAVAILABLE",
+  "message": "Confirmation unavailable. Retry with the same Idempotency-Key and request body."
+}
+```
+
+The [wallet](../gateway/public/client.js) automatically retries a keyed write at most twice when it receives this code, status and one-second retry instruction together. It waits one second before the first retry and two seconds before the second, each with up to 249 ms of random delay. It keeps the original payload and key, including across a token refresh. It leaves unkeyed writes, conflicts, network failures and other server errors for manual recovery. If confirmation remains unavailable, check the transaction history before starting another payment.
+
+The [integration tests](../tests/integration/recovery.test.cjs) disconnect a real client while it waits for a wallet lock. A separate test lets PostgreSQL commit, then simulates losing the acknowledgement. Six retries must recover the stored response and leave one reservation and one fraud job. The [Kubernetes drill](cluster.md#client-retries-during-primary-replacement) also probes the gateway while replacing the primary.
+
 ### Retry pressure test
 
 The [recovery suite](../tests/integration/recovery.test.cjs) starts two Node worker threads with independent controller instances and two-connection PostgreSQL pools. Each submits 32 copies of the same payment in one burst. The table counts transaction checkouts after authentication, excluding HTTP and authentication queries.

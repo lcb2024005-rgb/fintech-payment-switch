@@ -70,6 +70,96 @@ beforeEach(async () => {
 afterEach(async () => { await pool.query('DROP SCHEMA ' + schema + ' CASCADE'); });
 after(async () => { await ledger.close(); await pool.end(); });
 
+function checkOutage(response) {
+  assert.equal(response.status,503);
+  assert.equal(response.headers['retry-after'],'1');
+  assert.equal(response.headers['cache-control'],'no-store');
+  assert.equal(response.body.code,'DATABASE_UNAVAILABLE');
+  assert.match(response.body.message,/same Idempotency-Key/);
+  assert.doesNotMatch(response.text,/ECONN|socket|private|postgres|stack/i);
+}
+
+test('disconnect during a locked payment aborts the claim and the same key recovers', {timeout:15000}, async()=>{
+  const key = randomUUID();
+  const send = ()=>post(alice,'/payments',{recipientId:bob,amount:'2.34'},key);
+  const blocker = await pool.connect();
+  const acquired = new Map();
+  const remember = db=>acquired.set(db.processID,db);
+  let pending;
+  try {
+    await blocker.query('BEGIN');
+    await blocker.query('SELECT 1 FROM wallets WHERE user_id=$1 FOR UPDATE',[alice]);
+    pool.on('acquire',remember);
+    pending = send().then(r=>r);
+    // Cut only the local socket that this request checked out and that our row lock blocks.
+    let blocked;
+    for (let i=0;i<200 && !blocked;i++) {
+      const {rows} = await blocker.query(`SELECT pid FROM pg_locks
+        WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`);
+      blocked = rows.map(row=>acquired.get(row.pid)).find(Boolean);
+      if (!blocked) await new Promise(resolve=>setTimeout(resolve,20));
+    }
+    assert.ok(blocked,'payment never reached the wallet lock');
+    blocked.connection.stream.destroy();
+    checkOutage(await pending);
+  } finally {
+    pool.off('acquire',remember);
+    await blocker.query('ROLLBACK');
+    blocker.release();
+    await pending;
+  }
+  assert.equal((await one('SELECT count(*) FROM idempotency_keys')).count,'0');
+  const retried = await send().expect(201);
+  assert.deepEqual((await send().expect(201)).body,retried.body);
+  assert.equal(await available(),97.66);
+});
+
+test('a lost PostgreSQL commit acknowledgement can be retried without a second reservation',async t=>{
+  const key = randomUUID(), body = {recipientId:bob,amount:'2.34'};
+  const connect = pool.connect.bind(pool);
+  let dropped = false;
+  // pool.query uses the callback form for authentication. Intercept the transaction only.
+  t.mock.method(pool,'connect',(...args)=>{
+    if (args.length || dropped) return connect(...args);
+    return connect().then(db=>{
+      const query = db.query.bind(db);
+      t.mock.method(db,'query',async(sql,...params)=>{
+        const result = await query(sql,...params);
+        if (sql==='COMMIT' && !dropped) {
+          dropped=true;
+          throw Object.assign(Error('private socket details'),{code:'ECONNRESET'});
+        }
+        return result;
+      });
+      return db;
+    });
+  });
+  checkOutage(await post(alice,'/payments',body,key));
+  assert.ok(dropped);
+  const stored = await one('SELECT response_body FROM idempotency_keys');
+  const replies = await Promise.all(Array.from({length:6},()=>post(alice,'/payments',body,key).expect(201)));
+  for (const reply of replies) assert.deepEqual(reply.body,stored.response_body);
+  await post(alice,'/payments',{...body,amount:'3.00'},key).expect(409);
+  assert.equal((await one("SELECT count(*) FROM ledger_entries WHERE type='payment'")).count,'1');
+  assert.equal((await one("SELECT count(*) FROM outbox_events WHERE event_type='fraud_check'")).count,'1');
+  assert.equal(await available(),97.66);
+});
+
+test('database outage during authentication is distinct from a broken SQL query', async t=>{
+  const request = ()=>post(alice,'/payments',{recipientId:bob,amount:'1.00'});
+  for (const code of ['57P01','57P03','ECONNREFUSED','42601']) {
+    const mock = t.mock.method(pool,'query',async()=>{throw Object.assign(Error('private details'),{code});});
+    const response = await request();
+    mock.mock.restore();
+    if (code==='42601') {
+      assert.equal(response.status,500);
+      assert.equal(response.headers['retry-after'],undefined);
+      assert.equal(response.body.code,undefined);
+    } else checkOutage(response);
+  }
+  assert.equal((await one('SELECT count(*) FROM idempotency_keys')).count,'0');
+});
+
 test('two gateway replicas collapse matching retries without exhausting their transaction pools',
   {timeout:30000}, async t => {
     const key = randomUUID();

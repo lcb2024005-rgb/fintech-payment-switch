@@ -153,6 +153,8 @@ Run `Remove-Item Env:DATABASE_URL` before further Compose commands so the contai
 
 ## API
 
+If a payment returns `503` with code `DATABASE_UNAVAILABLE`, wait for `Retry-After` and [retry the same request](docs/recovery.md#during-database-failover). Reuse the original idempotency key. A database connection can drop after the payment commits.
+
 All routes begin with `/api/v1`. Send the login token as `Authorization: Bearer <token>`. A payment takes a recipient **user UUID**, an optional description (up to 500 characters) and a USD amount from $0.50 to $999,999.99. Send amounts as decimal strings for exact cents. Idempotency keys are 1–255 printable non-space ASCII characters; the prefix `v2:` is reserved.
 
 | Method and path | Purpose |
