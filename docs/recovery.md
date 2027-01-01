@@ -99,6 +99,28 @@ Wait-DemoSettlement $r.refund.id
 
 The `account_postings` view projects two signed legs per settlement. Every top-up debits a clearing account with a null user ID. The independent reconciler reads the original top-ups and settlements, checks wallet totals and validates refund direction, caps and reservations.
 
+## Full reconciliation benchmark
+
+The [reconciler](../gateway/src/services/reconcile.js) reads every payment event in sequence, checks state transitions and compares each final event with its ledger entry. It checks outstanding jobs and recomputes balances in the same database snapshot. It returns the first 100 findings in deterministic order with the total count.
+
+An initial plan spent 1.63 seconds reading 143,360 events through the original index and 25 ms checking for missing jobs. [Migration 004](../scripts/migrations/004_recovery.sql) now includes `status` and `snapshot` in the existing `(payment_id, sequence)` index. PostgreSQL can answer the history check directly from the index on pages marked all-visible. The SQL and audit scope are unchanged.
+
+Run `node tests/load/reconciliation_plan.cjs` with the gateway dependencies installed and `TEST_DATABASE_URL` pointing to disposable PostgreSQL. The [benchmark](../tests/load/reconciliation_plan.cjs) creates a private schema, records 32,768 settled and 8,192 open payments through the lifecycle triggers, and creates 110,592 outbox jobs. It vacuums and analyzes the fixture, alternates the two index definitions on the same rows, and drops the schema at the end.
+
+These local PostgreSQL 18.6 measurements use `EXPLAIN (ANALYZE, BUFFERS, TIMING OFF)`. Each index went first in two of four pairs. Index builds and a warm-up after each build are excluded.
+
+| Measurement | Original index | Covering index |
+| --- | ---: | ---: |
+| Full reconciliation runs in ms | 3,438.646 / 3,714.084 / 3,334.052 / 2,820.644 | 1,317.600 / 1,658.660 / 1,713.607 / 1,346.126 |
+| Median execution time | 3,386.349 ms | 1,502.393 ms |
+| Shared buffer hits plus reads per audit | 160,592 | 17,560 |
+| Buffer accesses for the event scan | 144,059 | 1,027 |
+| Index size in bytes | 5,849,088 | 8,462,336 |
+
+Median execution time fell 55.6% on this fixture. The covering index used 44.7% more space. Its index-only scans needed zero heap fetches after vacuum. Newly inserted events may still need heap reads. These trials used two wallets and no concurrent writers. They do not measure write overhead or production throughput.
+
+The benchmark also marks 137 pending fraud jobs as processed in a transaction. It verifies the first 100 missing-job IDs and the total of 137, rolls back and requires a clean audit. The [upgrade tests](../tests/integration/recovery.test.cjs) check that rerunning 004 preserves history and avoids rebuilding the new index. For an existing installation follow the [upgrade procedure](#upgrade) and allow time for the original index to be rebuilt under lock.
+
 ## Wallet statement pagination
 
 Use the last response's `next` payment ID as `before` until `next` is null. Each page contains up to 100 entries. PostgreSQL compares the original timestamp at full precision, then the payment ID for ties. Legacy entries without a timestamp sort last and keep `postedAt: null`. A cursor belonging to another wallet returns an empty page. Newer postings do not shift the cursor. Pages are separate reads, so refresh the first page for new activity.

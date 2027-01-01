@@ -54,7 +54,17 @@ BEGIN
       WHERE type IN ('payment','refund') AND metadata->>'flow'='v2';
   END IF;
 END $$;
-CREATE INDEX IF NOT EXISTS payment_events_order ON payment_events(payment_id,sequence);
+-- Cover the reconciler's ordered scan of every event. Replace only the
+-- original index in this schema, once, in the same migration transaction.
+DO $$
+BEGIN
+  IF pg_get_indexdef(to_regclass(format('%I.payment_events_order',current_schema()))) =
+     format('CREATE INDEX payment_events_order ON %I.payment_events USING btree (payment_id, sequence)',current_schema()) THEN
+    EXECUTE format('DROP INDEX %I.payment_events_order',current_schema());
+  END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS payment_events_order ON payment_events(payment_id,sequence)
+  INCLUDE (status,snapshot);
 
 -- Use the same transition rules for live writes and read-only reconciliation.
 CREATE OR REPLACE FUNCTION valid_transfer_step(kind text, old_state text, new_state text)

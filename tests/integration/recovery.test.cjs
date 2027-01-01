@@ -325,12 +325,26 @@ test('payment history lost from an existing schema stays visible after rerunning
   assert.deepEqual(issues.map(r=>[r.id,r.issue]),[[id,'payment history mismatch']]);
 });
 
-test('upgrading twice preserves the original lifecycle without inventing events', async () => {
+test('upgrading the event index covers reconciliation once and preserves the original timeline', async () => {
   const id = await create();
   await approve(id);
+  const index = ()=>one(`SELECT indexrelid AS oid,indnkeyatts AS keys,indnatts AS columns,
+    pg_get_indexdef(indexrelid,3,true) AS third,pg_get_indexdef(indexrelid,4,true) AS fourth
+    FROM pg_index WHERE indexrelid='payment_events_order'::regclass`);
+  const fresh = await index();
+  // Reproduce the original migration in this test's private schema.
+  await pool.query('DROP INDEX '+schema+'.payment_events_order');
+  await pool.query('CREATE INDEX payment_events_order ON payment_events(payment_id,sequence)');
+  const original = await index();
+  assert.equal(original.columns,2);
   const migration = source('migrations/004_recovery.sql');
   await pool.query(migration);
+  const upgraded = await index();
+  assert.deepEqual({...upgraded,oid:null},{oid:null,keys:2,columns:4,third:'status',fourth:'snapshot'});
+  assert.deepEqual({...fresh,oid:null},{...upgraded,oid:null});
+  assert.notEqual(upgraded.oid,original.oid);
   await pool.query(migration);
+  assert.deepEqual(await index(),upgraded);
   const response = await get(alice,'/payments/'+id+'/events');
   assert.deepEqual(response.body.events.map(e=>e.status),['pending','approved']);
 });
