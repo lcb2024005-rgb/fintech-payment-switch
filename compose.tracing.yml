@@ -1,0 +1,28 @@
+# Local, in-memory traces. The OTLP receiver is internal to Compose.
+x-traces: &traces
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://jaeger:4318/v1/traces
+services:
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
+    networks: [gateway-net]
+    ports: ["127.0.0.1:16686:16686"]
+  gateway:
+    environment:
+      <<: *traces
+      OTEL_SERVICE_NAME: gateway
+  stream-publisher:
+    environment:
+      <<: *traces
+      OTEL_SERVICE_NAME: stream-publisher
+  charge-worker:
+    environment:
+      <<: *traces
+      OTEL_SERVICE_NAME: charge-worker
+  ai-engine:
+    environment:
+      <<: *traces
+      OTEL_SERVICE_NAME: ai-engine
+  ledger-service:
+    environment:
+      <<: *traces
+      OTEL_SERVICE_NAME: ledger-service

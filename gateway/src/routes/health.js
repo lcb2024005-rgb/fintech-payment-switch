@@ -5,6 +5,8 @@
 const { Router } = require('express');
 const config = require('../config');
 const { healthCheck: dbHealthCheck, query } = require('../config/database');
+const { snapshot } = require('../services/operations');
+const { coalesced, inflight } = require('../middleware/idempotency');
 const { healthCheck: redisHealthCheck } = require('../config/redis');
 const client = require('prom-client');
 
@@ -12,6 +14,8 @@ const router = Router();
 
 // ── Prometheus Metrics Setup ─────────────────────────────────────────────────
 const register = new client.Registry();
+register.registerMetric(coalesced);
+register.registerMetric(inflight);
 
 // Default Node.js metrics (event loop lag, heap usage, etc.)
 client.collectDefaultMetrics({ register });
@@ -25,18 +29,40 @@ const httpRequestDuration = new client.Histogram({
 });
 register.registerMetric(httpRequestDuration);
 
-// Query the indexed due queue only. Never use account or payment IDs as labels.
-const overdue = new client.Gauge({
-  name: 'payment_outbox_oldest_due_seconds',
-  help: 'Seconds since the earliest dispatch became due',
+// Never use account or payment IDs as labels.
+const gauge = (name, help, labelNames = []) =>
+  new client.Gauge({ name, help, labelNames, registers: [register] });
+const overdue = gauge('payment_outbox_oldest_due_seconds', 'Seconds since the earliest dispatch became due');
+const laneOverdue = gauge('payment_outbox_lane_oldest_due_seconds', 'Seconds since the oldest due job in each dispatch lane', ['lane']);
+const stalled = gauge('payment_stalled_total_current', 'Open payments or refunds older than fifteen minutes');
+const failed = gauge('payment_quarantined_jobs', 'Quarantined outbox jobs');
+const dead = gauge('payment_dead_letters', 'Messages in dead-letter streams');
+const workers = gauge('payment_worker_up', 'Consumer heartbeat present in the last 45 seconds', ['worker']);
+const entries = gauge('payment_stream_entries', 'Unread and in-flight stream entries', ['worker']);
+const oldest = gauge('payment_stream_oldest_seconds', 'Seconds since publication of the oldest remaining stream entry', ['worker']);
+const redisUp = gauge('payment_redis_up', 'Redis operational signals available');
+
+register.registerMetric(new client.Gauge({
+  name: 'payment_review_queue_size',
+  help: 'Quarantined provider jobs awaiting reconciliation',
   async collect() {
     const { rows: [row] } = await query(
-      `SELECT COALESCE(EXTRACT(epoch FROM NOW()-MIN(next_attempt_at)),0) AS age
-       FROM outbox_events WHERE status='pending' AND next_attempt_at<=NOW()`);
+      "SELECT count(*) AS total FROM outbox_events WHERE status='failed' AND event_type IN ('charge','refund')");
+    this.set(Number(row.total));
+  },
+}));
+
+register.registerMetric(new client.Gauge({
+  name: 'payment_oldest_reservation_seconds',
+  help: 'Age of the oldest open wallet reservation',
+  async collect() {
+    const { rows: [row] } = await query(
+      `SELECT COALESCE(EXTRACT(epoch FROM NOW()-MIN(created_at)),0) AS age
+       FROM ledger_entries WHERE type IN ('payment','refund') AND metadata->>'flow'='v2'
+         AND status IN ('pending','approved','processing','completed')`);
     this.set(Number(row.age));
   },
-});
-register.registerMetric(overdue);
+}));
 
 // ── Health Check ─────────────────────────────────────────────────────────────
 router.get('/health', async (req, res) => {
@@ -62,6 +88,18 @@ router.get('/health', async (req, res) => {
 // ── Prometheus Metrics Endpoint ──────────────────────────────────────────────
 router.get('/metrics', async (req, res, next) => {
   try {
+    const health = await snapshot();
+    overdue.set(health.lag);
+    for (const [lane, age] of Object.entries(health.dispatchLagSeconds)) laneOverdue.set({ lane }, age);
+    stalled.set(health.stalled);
+    failed.set(health.failed);
+    dead.set(health.deadLetters ?? NaN);
+    redisUp.set(Number(health.redis));
+    for (const [worker, up] of Object.entries(health.workers)) workers.set({ worker }, Number(up));
+    for (const [worker, queue] of Object.entries(health.streamBacklog)) {
+      entries.set({ worker }, queue?.entries ?? NaN);
+      oldest.set({ worker }, queue?.oldestSeconds ?? NaN);
+    }
     const output = await register.metrics();
     res.set('Content-Type', register.contentType);
     res.end(output);

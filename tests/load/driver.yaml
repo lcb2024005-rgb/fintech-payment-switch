@@ -1,0 +1,33 @@
+# Test-only client. Keep its CPU and memory out of gateway autoscaling samples.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: load-driver
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  activeDeadlineSeconds: 1200
+  containers:
+    - name: client
+      image: switch/gateway:drill
+      imagePullPolicy: Never
+      command: [node, -e, "setInterval(()=>{},60000)"]
+      env:
+        - name: SWITCH_DISPOSABLE_DRILL
+          value: "yes"
+        - name: PAYMENT_PROVIDER
+          value: simulated
+        - name: JWT_SECRET
+          valueFrom:
+            secretKeyRef: {name: switch-runtime, key: jwt}
+        - name: DATABASE_URL
+          valueFrom:
+            secretKeyRef: {name: switch-db-app, key: uri}
+      resources:
+        limits: {cpu: "1", memory: 384Mi}
+        requests: {cpu: 100m, memory: 96Mi}
+      securityContext:
+        runAsUser: 10001
+        runAsNonRoot: true
+        allowPrivilegeEscalation: false
+        capabilities: {drop: [ALL]}

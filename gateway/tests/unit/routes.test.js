@@ -20,6 +20,8 @@ jest.mock('../../src/middleware/auth', () => ({
 jest.mock('../../src/controllers/paymentController', () => ({
   createPayment: (req, res) => res.status(201).json({ accepted: req.body.description }),
   getPayment: (req, res) => res.json({}),
+  getEvents: (req, res) => res.json({}),
+  cancelPayment: (req, res) => res.json({}),
   listPayments: (req, res) => res.json({}),
 }));
 

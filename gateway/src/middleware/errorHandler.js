@@ -7,12 +7,27 @@
 
 const config = require('../config');
 const logger = require('../utils/logger');
+const { DatabaseUnavailable } = require('../utils/databaseError');
 
 /**
  * Express error-handling middleware (4 arguments required).
  */
 // eslint-disable-next-line no-unused-vars
 const errorHandler = (err, req, res, _next) => {
+  if (err instanceof DatabaseUnavailable) {
+    // Authentication can fail before key validation. A commit can succeed
+    // even when its acknowledgement never reaches the gateway.
+    const keyed = req.method === 'POST' && req.get('Idempotency-Key');
+    logger.warn('Database unavailable', { method: req.method, code: err.cause?.code });
+    return res.status(503).set({ 'Retry-After': '1', 'Cache-Control': 'no-store' }).json({
+      error: 'Service Unavailable',
+      code: 'DATABASE_UNAVAILABLE',
+      message: keyed
+        ? 'Confirmation unavailable. Retry with the same Idempotency-Key and request body.'
+        : 'The service is temporarily unavailable. Please try again later.',
+    });
+  }
+
   // Default to 500 if no status code is set
   const statusCode = err.statusCode || err.status || 500;
   const isServerError = statusCode >= 500;

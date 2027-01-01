@@ -4,7 +4,10 @@
 // Configures middleware stack and mounts all route handlers.
 // =============================================================================
 
+require('./config').validateHttp();
+const { publicSandbox } = require('./config');
 const express = require('express');
+const path = require('node:path');
 const cors = require('cors');
 const helmet = require('helmet');
 const morgan = require('morgan');
@@ -59,18 +62,33 @@ app.use((req, res, next) => {
   next();
 });
 
+if (publicSandbox) {
+  // Only the customer-facing simulator is available on a public trial domain.
+  app.use(['/metrics','/api/v1/admin','/api/v1/reviews','/api/v1/webhooks'],
+    (req,res) => res.sendStatus(404));
+  const { rateLimiter } = require('./middleware/rateLimiter');
+  const writes = rateLimiter({keyPrefix:'sandbox-writes',maxRequests:80,windowMs:60000});
+  app.use('/api/v1', (req,res,next) => req.method === 'POST' ? writes(req,res,next) : next());
+}
+
 // 4. IP Blocker — never block signed callbacks or health probes
 app.use('/api/v1/auth', ipBlocker);
 app.use('/api/v1/payments', ipBlocker);
 app.use('/api/v1/wallets', ipBlocker);
+app.use('/api/v1/reviews', ipBlocker);
+app.use('/api/v1/admin', ipBlocker);
 
 // 5. HTTP request logging
 app.use(morgan('combined', {
-  skip: (req) => req.path === '/health' || req.path === '/metrics',
+  skip: (req) => publicSandbox || req.path === '/health' || req.path === '/metrics',
 }));
 
-// 6. Payload size enforcement (10KB max) — secondary defense
-app.use(payloadSizeGuard(10240));
+// 6. Payload size enforcement (10KB max) — secondary defense.
+// Signed provider events can be larger and have their own limit in the webhook router.
+const limitApiPayload = payloadSizeGuard(10240);
+app.use((req, res, next) => (
+  req.path.startsWith('/api/v1/webhooks') ? next() : limitApiPayload(req, res, next)
+));
 
 // 7. JSON body parser (with built-in size limit)
 // NOTE: Webhook routes need raw body, so they use express.raw() in their own router.
@@ -91,6 +109,14 @@ app.use((req, res, next) => {
 // Health & metrics (no auth required)
 app.use('/', healthRoutes);
 
+// The wallet uses same-origin API requests and locally hosted assets only.
+if (publicSandbox) {
+  const page = require('node:fs').readFileSync(path.join(__dirname,'../public/index.html'),'utf8')
+    .replace('</head>', '<meta name="switch-sandbox"></head>');
+  app.get(['/','/index.html'], (req,res) => res.type('html').send(page));
+}
+app.use(express.static(path.join(__dirname, '../public'), { cacheControl: false }));
+
 // Webhook routes (raw body parser, no standard JSON parsing)
 app.use('/api/v1/webhooks', webhookRoutes);
 
@@ -102,6 +128,8 @@ app.use('/api/v1/payments', paymentRoutes);
 
 // Wallet routes (auth + idempotency)
 app.use('/api/v1/wallets', walletRoutes);
+app.use('/api/v1/reviews', require('./routes/reviews'));
+app.use('/api/v1/admin', require('./routes/admin'));
 
 // =============================================================================
 // 404 Handler

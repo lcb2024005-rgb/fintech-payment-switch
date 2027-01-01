@@ -4,6 +4,9 @@
 // Loads all environment variables with sensible defaults.
 // =============================================================================
 
+const { randomUUID } = require('node:crypto');
+const { hostname } = require('node:os');
+
 const config = {
   // ── General ────────────────────────────────────────────────────────────
   env: process.env.NODE_ENV || 'development',
@@ -27,7 +30,8 @@ const config = {
   ledgerStream: {
     name: process.env.LEDGER_STREAM_NAME || 'ledger:settlements',
     consumerGroup: process.env.LEDGER_CONSUMER_GROUP || 'settlement-group',
-    consumerName: process.env.HOSTNAME || `ledger-worker-${process.pid}`,
+    // Replicas can share a hostname, and process IDs can be reused on restart.
+    consumerName: `${hostname()}-${randomUUID()}`,
     batchSize: parseInt(process.env.LEDGER_BATCH_SIZE, 10) || 10,
     blockMs: parseInt(process.env.LEDGER_BLOCK_MS, 10) || 5000,
   },

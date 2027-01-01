@@ -32,6 +32,8 @@ pydantic-settings==2.7.1
 
 # Monitoring
 prometheus-client==0.21.1
+opentelemetry-sdk==1.46.2
+opentelemetry-exporter-otlp-proto-http==1.46.2
 
 # Logging
 python-json-logger==3.2.1

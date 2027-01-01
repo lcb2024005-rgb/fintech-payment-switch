@@ -26,8 +26,9 @@ stripe.paymentIntents.create = async (params, options) => {
   return { ...params, amount_received: params.amount, id: 'pi_' + params.metadata.internal_payment_id, status: 'succeeded' };
 };
 const streams = [];
-const redis = { eval: async () => 1, get: async () => null, xadd: async (...args) => streams.push(args) };
-require.cache[gateway.resolve('./src/config/redis')] = { exports: { redis } };
+const redis = { eval: async () => 1, get: async () => null, xlen: async () => 0,
+  xadd: async (...args) => streams.push(args) };
+require.cache[gateway.resolve('./src/config/redis')] = { exports: { redis, healthCheck: async () => true } };
 const app = gateway('./src/app');
 const [alice, bob, carol] = [randomUUID(), randomUUID(), randomUUID()];
 const token = id => 'Bearer ' + jwt.sign({ id }, process.env.JWT_SECRET);
@@ -40,6 +41,10 @@ before(async () => {
   const migration = fs.readFileSync(path.resolve(__dirname, '../../scripts/migrations/002_payment_integrity.sql'), 'utf8');
   await pool.query(migration);
   await pool.query(migration);
+  const operations = fs.readFileSync(path.resolve(__dirname, '../../scripts/migrations/003_operations.sql'), 'utf8');
+  await pool.query(operations);
+  await pool.query(operations);
+  await pool.query(fs.readFileSync(path.resolve(__dirname, '../../scripts/migrations/004_recovery.sql'), 'utf8'));
   for (const id of [alice, bob, carol]) {
     await pool.query("INSERT INTO users(id,email,password_hash) VALUES($1,$2,'offline')", [id, id + '@example.test']);
     await pool.query('INSERT INTO wallets(user_id,balance) VALUES($1,$2)', [id, id === bob ? 0 : 100]);
@@ -107,8 +112,27 @@ test('concurrent dispatch and forged settlement fields cannot double post or red
   assert.equal(records.rowCount,1);
   assert.equal(records.rows[0].fraud_score,'0.000');
   const { recordIntent } = gateway('./src/services/charge');
-  await recordIntent(id, {...charges[0].params, id:'pi_'+id, status:'canceled'},true);
+  await recordIntent(id, {...charges[0].params, id:'pi_'+id, status:'canceled',amount_received:0},true);
   assert.equal(await status(id),'settled');
+});
+
+test('dashboard uses posted funds, handles filters and scopes totals to the signed-in user', async () => {
+  const flow = '/api/v1/wallets/me/cash-flow';
+  const get = (id, path) => request(app).get(path).set('Authorization', token(id)).expect(200);
+  await request(app).get(flow).expect(401);
+  const totals = async id => (await get(id, flow)).body.days.reduce((sum, day) =>
+    [sum[0] + Number(day.incoming), sum[1] + Number(day.outgoing)], [0, 0]);
+  assert.deepEqual(await totals(alice), [100, 1.23]);
+  assert.deepEqual(await totals(bob), [1.23, 0]);
+  assert.deepEqual(await totals(carol), [100, 0]);
+  const posted = await get(bob, '/api/v1/payments?direction=received&status=posted');
+  assert.deepEqual(posted.body.payments.map(p => p.amount), [1.23]);
+  const open = await get(alice, '/api/v1/payments?direction=sent&status=open');
+  assert.deepEqual(open.body.payments.map(p => p.amount).sort(), [10, 3]);
+  const rejected = await get(alice, '/api/v1/payments?status=unsuccessful');
+  assert.deepEqual(rejected.body.payments.map(p => p.status), ['blocked']);
+  await request(app).get('/api/v1/payments?direction=unknown').set('Authorization',token(bob)).expect(400);
+  await request(app).get('/api/v1/payments?status=open&status=posted').set('Authorization',token(bob)).expect(400);
 });
 
 test('competing payments cannot spend the same reserved balance', async () => {
@@ -143,8 +167,8 @@ test('an in-flight intent needs a matching signed success webhook to settle', as
   await processBatch();
   assert.equal(await status(id),'processing');
   const send = (changes, signed=true) => {
-    const payload = JSON.stringify({ type:'payment_intent.succeeded', data:{object:{
-      ...intent, status:'succeeded',amount_received:intent.amount,...changes
+    const payload = JSON.stringify({ id:'evt_'+randomUUID(),livemode:false,type:'payment_intent.succeeded', data:{object:{
+      ...intent, livemode:false,status:'succeeded',amount_received:intent.amount,...changes
     }}});
     const header = stripe.webhooks.generateTestHeaderString({payload,secret:process.env.STRIPE_WEBHOOK_SECRET});
     return request(app).post('/api/v1/webhooks/stripe').type('json')
@@ -234,6 +258,7 @@ test('opposing transfers acquire wallets in the same order and conserve every ce
   const payments = await Promise.all(Array.from({length:32},(_,i)=>i%2?post(a,b,1.01):post(b,a,1.02)));
   assert.ok(payments.every(r=>r.status===201));
   const ids = payments.map(r=>r.body.payment.id);
+  await pool.query("UPDATE ledger_entries SET status='approved', fraud_score=0 WHERE payment_id=ANY($1::uuid[])",[ids]);
   await pool.query(`UPDATE ledger_entries SET status='completed', fraud_score=0,
     stripe_payment_intent_id='pi_'||payment_id WHERE payment_id=ANY($1::uuid[])`,[ids]);
   const results = await Promise.all(ids.concat(ids).map(payment_id=>ledger.settle({payment_id})));

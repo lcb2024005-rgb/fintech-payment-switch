@@ -1,0 +1,306 @@
+[
+  {
+    "commit": "6e31b5b8e756511a5e547368e578333c2faed857",
+    "run": "https://github.com/lcb2024005-rgb/fintech-payment-switch/actions/runs/53084694918/job/164382246010",
+    "measurements": {
+      "clients": 32,
+      "perClient": 64,
+      "settled": 2048,
+      "retries": 32,
+      "issues": 0,
+      "acceptanceMs": {
+        "p50": 159.42,
+        "p95": 277.86,
+        "p99": 376.11,
+        "max": 435.96
+      },
+      "settlementMs": {
+        "p50": 8559.76,
+        "p95": 8896.07,
+        "p99": 8998.35,
+        "max": 9150.45
+      },
+      "acceptanceSeconds": 11.207,
+      "throughSettlementSeconds": 19.834,
+      "acceptedPerSecond": 182.75,
+      "digest": "0665d264d28298502e9d16371b590b8283e072088933df1a08f43d70101178b6"
+    },
+    "synchronousCandidates": 2,
+    "peakReadyGateways": null,
+    "primaryBefore": "switch-db-1",
+    "primaryAfter": "switch-db-2",
+    "promotionObservedSeconds": 184,
+    "receiptsAndReconciliationVerified": true,
+    "postFailoverWriteAndReplayVerified": true,
+    "concurrentDeliveriesPerFraudWorker": 1
+  },
+  {
+    "commit": "8c36e6341d74392610e3621c5b09cbf10d6e852c",
+    "run": "https://github.com/lcb2024005-rgb/fintech-payment-switch/actions/runs/53085858492/job/164385925041",
+    "measurements": {
+      "clients": 64,
+      "perClient": 128,
+      "settled": 8192,
+      "retries": 64,
+      "issues": 0,
+      "acceptanceMs": {
+        "p50": 306.99,
+        "p95": 583.31,
+        "p99": 856.34,
+        "max": 1506.68
+      },
+      "settlementMs": {
+        "p50": 42544.19,
+        "p95": 44780.3,
+        "p99": 45015.56,
+        "max": 45202.69
+      },
+      "acceptanceSeconds": 42.608,
+      "throughSettlementSeconds": 84.726,
+      "acceptedPerSecond": 192.26,
+      "digest": "e5ff79f881189a7cc64069627d53a511050a3ea98df1e701368e520daab7d0f1"
+    },
+    "synchronousCandidates": 2,
+    "peakReadyGateways": 5,
+    "primaryBefore": "switch-db-1",
+    "primaryAfter": "switch-db-2",
+    "promotionObservedSeconds": 13,
+    "receiptsAndReconciliationVerified": true,
+    "postFailoverWriteAndReplayVerified": true,
+    "concurrentDeliveriesPerFraudWorker": 1
+  },
+  {
+    "commit": "cafb4e3aa092b08a4c3c578fbc9deae3165ad631",
+    "run": "https://github.com/lcb2024005-rgb/fintech-payment-switch/actions/runs/53087219863/job/164390496807",
+    "measurements": {
+      "clients": 64,
+      "perClient": 128,
+      "settled": 8192,
+      "retries": 64,
+      "issues": 0,
+      "acceptanceMs": {
+        "p50": 290.98,
+        "p95": 510.57,
+        "p99": 713.05,
+        "max": 977.45
+      },
+      "settlementMs": {
+        "p50": 32018.01,
+        "p95": 33669.21,
+        "p99": 33907.97,
+        "max": 34078.51
+      },
+      "acceptanceSeconds": 40.24,
+      "throughSettlementSeconds": 74.35,
+      "acceptedPerSecond": 203.58,
+      "digest": "50fd1616881e42c6217a33c565089ee359053b9ba58be0d5814eff5d7222009c"
+    },
+    "synchronousCandidates": 2,
+    "peakReadyGateways": 5,
+    "primaryBefore": "switch-db-1",
+    "primaryAfter": "switch-db-2",
+    "promotionObservedSeconds": 13,
+    "receiptsAndReconciliationVerified": true,
+    "postFailoverWriteAndReplayVerified": true,
+    "concurrentDeliveriesPerFraudWorker": 1
+  },
+  {
+    "commit": "bc8094367b77720929d3805ba86d2da5125fa764",
+    "run": "https://github.com/lcb2024005-rgb/fintech-payment-switch/actions/runs/53088470079/job/164394266233",
+    "measurements": {
+      "clients": 64,
+      "perClient": 128,
+      "settled": 8192,
+      "retries": 64,
+      "issues": 0,
+      "stagesMs": {
+        "fraud": {
+          "p50": 27684.52,
+          "p95": 28784.1,
+          "p99": 28878.08,
+          "max": 28987.83
+        },
+        "provider": {
+          "p50": 162.48,
+          "p95": 335.03,
+          "p99": 544.8,
+          "max": 762.12
+        },
+        "ledger": {
+          "p50": 353.35,
+          "p95": 785.01,
+          "p99": 1036.24,
+          "max": 1266.19
+        }
+      },
+      "acceptanceMs": {
+        "p50": 270.24,
+        "p95": 480.9,
+        "p99": 574.19,
+        "max": 811.03
+      },
+      "settlementMs": {
+        "p50": 28197.67,
+        "p95": 29238.4,
+        "p99": 29361.98,
+        "max": 29507.77
+      },
+      "acceptanceSeconds": 37.752,
+      "throughSettlementSeconds": 66.784,
+      "acceptedPerSecond": 216.99,
+      "digest": "35ef561ccdaf4c5db09d0b286f3fba9a7fe31ce7405ccbf8191f524bcfd19a69"
+    },
+    "synchronousCandidates": 2,
+    "peakReadyGateways": 5,
+    "primaryBefore": "switch-db-1",
+    "primaryAfter": "switch-db-2",
+    "promotionObservedSeconds": 13,
+    "receiptsAndReconciliationVerified": true,
+    "postFailoverWriteAndReplayVerified": true,
+    "concurrentDeliveriesPerFraudWorker": 1
+  },
+  {
+    "commit": "44a2896fffea62f2b02967f037e1dcf96b62bf4d",
+    "run": "https://github.com/lcb2024005-rgb/fintech-payment-switch/actions/runs/53089665044/job/164398041390",
+    "measurements": {
+      "clients": 64,
+      "perClient": 128,
+      "settled": 8192,
+      "retries": 64,
+      "issues": 0,
+      "stagesMs": {
+        "fraud": {
+          "p50": 32768.42,
+          "p95": 42149.25,
+          "p99": 42537.36,
+          "max": 42768.64
+        },
+        "provider": {
+          "p50": 110.81,
+          "p95": 337.54,
+          "p99": 491.16,
+          "max": 1155.48
+        },
+        "ledger": {
+          "p50": 6971.83,
+          "p95": 10134.88,
+          "p99": 10536.22,
+          "max": 11339.77
+        }
+      },
+      "acceptanceMs": {
+        "p50": 436.28,
+        "p95": 652.44,
+        "p99": 1017.26,
+        "max": 1586.73
+      },
+      "settlementMs": {
+        "p50": 42620.12,
+        "p95": 45800.57,
+        "p99": 46083.37,
+        "max": 46352.19
+      },
+      "acceptanceSeconds": 58.506,
+      "throughSettlementSeconds": 90.834,
+      "acceptedPerSecond": 140.02,
+      "digest": "0e7416763aa1230e95b6b15e3dfb023e6fc11e4ee3df4f16efaf9dd9ba15e428"
+    },
+    "synchronousCandidates": 2,
+    "peakReadyGateways": 5,
+    "primaryBefore": "switch-db-1",
+    "primaryAfter": "switch-db-2",
+    "promotionObservedSeconds": 13,
+    "receiptsAndReconciliationVerified": true,
+    "postFailoverWriteAndReplayVerified": true,
+    "concurrentDeliveriesPerFraudWorker": 3
+  },
+  {
+    "commit": "593eeb835673f96ca90b2f905bd358f6cdc11bc9",
+    "run": "https://github.com/lcb2024005-rgb/fintech-payment-switch/actions/runs/53101796063/job/164436217524",
+    "measurements": {
+      "clients": 64,
+      "perClient": 128,
+      "settled": 8192,
+      "retries": 64,
+      "issues": 0,
+      "stagesMs": {
+        "fraud": {
+          "p50": 29747.19,
+          "p95": 30679.84,
+          "p99": 30764.68,
+          "max": 30870.34
+        },
+        "provider": {
+          "p50": 148.33,
+          "p95": 324.2,
+          "p99": 448.26,
+          "max": 737.42
+        },
+        "ledger": {
+          "p50": 700.87,
+          "p95": 1377.49,
+          "p99": 2130.41,
+          "max": 2406.53
+        }
+      },
+      "acceptanceMs": {
+        "p50": 305.1,
+        "p95": 488.51,
+        "p99": 719.61,
+        "max": 1157.92
+      },
+      "settlementMs": {
+        "p50": 30656.97,
+        "p95": 31430.91,
+        "p99": 31535.21,
+        "max": 31736.98
+      },
+      "acceptanceSeconds": 41.195,
+      "throughSettlementSeconds": 71.216,
+      "acceptedPerSecond": 198.86,
+      "digest": "74e4ffc37a110059eb47770e6e2f67ecd0262d93c2296286d09f30656610dbfc",
+      "fraudTiming": {
+        "skipped": 0,
+        "publication": {
+          "samples": 8192,
+          "meanMs": 298.23
+        },
+        "queue": {
+          "samples": 8192,
+          "meanMs": 26545.617
+        },
+        "lookup": {
+          "samples": 8192,
+          "meanMs": 2.285
+        },
+        "scoring": {
+          "samples": 8192,
+          "meanMs": 0.085
+        },
+        "commit": {
+          "samples": 8192,
+          "meanMs": 13.64
+        }
+      },
+      "promotionReplay": {
+        "attempts": 31,
+        "matched": 27,
+        "serverErrors": 4,
+        "timeouts": 0,
+        "networkErrors": 0,
+        "maxSuccessGapMs": 2585.66,
+        "intervalMs": 500,
+        "requestTimeoutMs": 2000,
+        "consecutiveAfterPromotion": 3
+      }
+    },
+    "synchronousCandidates": 2,
+    "peakReadyGateways": 5,
+    "primaryBefore": "switch-db-1",
+    "primaryAfter": "switch-db-2",
+    "promotionObservedSeconds": 14,
+    "receiptsAndReconciliationVerified": true,
+    "postFailoverWriteAndReplayVerified": true,
+    "concurrentDeliveriesPerFraudWorker": 1
+  }
+]

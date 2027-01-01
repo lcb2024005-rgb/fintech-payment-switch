@@ -19,15 +19,19 @@ pool.on('error', (err) => {
   logger.error('Unexpected PostgreSQL pool error', { error: err.message });
 });
 
+function isPaymentId(id) {
+  return typeof id === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id);
+}
+
 async function settle({ payment_id: id }) {
-  if (typeof id !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id)) {
+  if (!isPaymentId(id)) {
     return false;
   }
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     const { rows: [entry] } = await client.query(
-      `SELECT * FROM ledger_entries WHERE payment_id=$1 AND type='payment'
+      `SELECT * FROM ledger_entries WHERE payment_id=$1 AND type IN ('payment','refund')
        AND metadata->>'flow'='v2' FOR UPDATE`, [id]);
     if (!entry || entry.status !== 'completed') {
       // Unknown, legacy and out-of-order notifications cannot authorize a transfer.
@@ -37,8 +41,24 @@ async function settle({ payment_id: id }) {
       return true;
     }
     const { sender_id: sender, recipient_id: recipient, amount, currency, fraud_score: score } = entry;
-    if (!entry.stripe_payment_intent_id || score == null || !sender || !recipient ||
-        sender === recipient || currency !== 'USD') throw Error('Missing settlement evidence');
+    if (!sender || !recipient || sender === recipient || currency !== 'USD') throw Error('Invalid wallets');
+    if (entry.type === 'refund') {
+      // Serialize partial returns on the original settlement and check the cap
+      // independently of the gateway before posting either balance.
+      const original = await client.query(
+        `SELECT payment_id FROM settlements WHERE payment_id=$1 AND sender_id=$2
+           AND recipient_id=$3 AND currency='USD' FOR UPDATE`,
+        [entry.original_payment_id, recipient, sender]);
+      if (!entry.provider_refund_id || !original.rowCount) throw Error('Missing refund evidence');
+      const remaining = await client.query(
+        `SELECT 1 FROM settlements s WHERE payment_id=$1 AND amount >= $2::numeric + (
+          SELECT COALESCE(sum(r.amount),0) FROM ledger_entries r
+          WHERE r.original_payment_id=s.payment_id AND r.status='settled')`,
+        [entry.original_payment_id, amount]);
+      if (!remaining.rowCount) throw Error('Refund cap exceeded');
+    } else if (!entry.stripe_payment_intent_id || score == null) {
+      throw Error('Missing settlement evidence');
+    }
     const wallets = await client.query(
       `SELECT user_id FROM wallets WHERE user_id IN ($1,$2) AND currency=$3
        ORDER BY user_id FOR UPDATE`, [sender, recipient, currency]);
@@ -78,4 +98,4 @@ const close = async () => {
   logger.info('PostgreSQL pool closed');
 };
 
-module.exports = { settle, healthCheck, close, pool };
+module.exports = { settle, isPaymentId, healthCheck, close, pool };

@@ -8,7 +8,54 @@
 # =============================================================================
 
 
+x-dispatcher: &dispatcher
+  build: ./gateway
+  command: ["node", "src/worker.js"]
+  stop_grace_period: 2m
+  restart: unless-stopped
+  networks: [gateway-net]
+  healthcheck:
+    test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1:3010/health"]
+    interval: 15s
+    timeout: 5s
+    retries: 3
+    start_period: 15s
+
+x-dispatch-environment: &dispatch-environment
+  NODE_ENV: ${NODE_ENV:-development}
+  DATABASE_URL: ${DATABASE_URL:-postgresql://gateway_user:gateway_secret_password@postgres:5432/payments_db}
+  DB_POOL_SIZE: "6"
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  # Internal scrape target only. Do not publish the probe port on the host.
+  WORKER_PROBE_HOST: "0.0.0.0"
+  WORKER_PROBE_PORT: "3010"
+
 services:
+  stream-publisher:
+    <<: *dispatcher
+    environment:
+      <<: *dispatch-environment
+      DISPATCH_LANE: streams
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      FRAUD_STREAM_NAME: ${FRAUD_STREAM_NAME:-fraud:transactions}
+      LEDGER_STREAM_NAME: ${LEDGER_STREAM_NAME:-ledger:settlements}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  charge-worker:
+    <<: *dispatcher
+    environment:
+      <<: *dispatch-environment
+      DISPATCH_LANE: charges
+      PAYMENT_PROVIDER: ${PAYMENT_PROVIDER:-simulated}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-sk_test_placeholder}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   # ── Node.js API Gateway ──────────────────────────────────────────────────
   gateway:
     build:
@@ -20,6 +67,7 @@ services:
     environment:
       - NODE_ENV=${NODE_ENV:-development}
       - PORT=3000
+      - DISPATCH_MODE=external
       - DATABASE_URL=${DATABASE_URL:-postgresql://gateway_user:gateway_secret_password@postgres:5432/payments_db}
       - REDIS_URL=${REDIS_URL:-redis://redis:6379}
       - JWT_SECRET=${JWT_SECRET:-dev-jwt-secret-change-me}
@@ -62,6 +110,7 @@ services:
       - REDIS_URL=${REDIS_URL:-redis://redis:6379}
       - FRAUD_THRESHOLD=${FRAUD_THRESHOLD:-0.85}
       - FALLBACK_THRESHOLD=${FALLBACK_THRESHOLD:-0.55}
+      - HOURLY_SEND_LIMIT=${HOURLY_SEND_LIMIT:-10000}
       - AUTO_BLOCK_IP=${AUTO_BLOCK_IP:-false}
       - BLOCK_TTL=${BLOCK_TTL:-86400}
       - FRAUD_STREAM_NAME=${FRAUD_STREAM_NAME:-fraud:transactions}
@@ -78,7 +127,7 @@ services:
       - gateway-net
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      test: ["CMD", "python3.11", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -128,6 +177,8 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - ./scripts/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./scripts/migrations/003_operations.sql:/docker-entrypoint-initdb.d/03-operations.sql:ro
+      - ./scripts/migrations/004_recovery.sql:/docker-entrypoint-initdb.d/04-recovery.sql:ro
     networks:
       - gateway-net
     restart: unless-stopped
@@ -164,6 +215,7 @@ services:
       - "127.0.0.1:9090:9090"
     volumes:
       - ./infra/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infra/monitoring/payment-alerts.yml:/etc/prometheus/payment-alerts.yml:ro
       - prometheus-data:/prometheus
     depends_on:
       - gateway

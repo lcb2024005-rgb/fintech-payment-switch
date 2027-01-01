@@ -53,6 +53,17 @@ jobs:
         working-directory: ./ledger-service
         run: npm run lint
 
+      - name: Check Prometheus configuration and alert behavior
+        working-directory: ./infra/monitoring
+        run: |
+          docker run --rm -v "$PWD:/rules:ro" -w /rules --entrypoint /bin/promtool prom/prometheus:v3.1.0 check config prometheus.yml
+          docker run --rm -v "$PWD:/rules:ro" -w /rules --entrypoint /bin/promtool prom/prometheus:v3.1.0 test rules alerts.test.yml
+
+      - name: Check sandbox exposure and optional tracing
+        run: |
+          node --test tests/integration/exposure.test.cjs tests/load/fraud.test.cjs tests/load/promotion.test.cjs
+          docker compose -f docker-compose.yml -f compose.tracing.yml config --quiet
+
       # Python linting
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -64,7 +75,7 @@ jobs:
 
       - name: Run Ruff
         working-directory: ./ai-engine
-        run: ruff check src/ tests/
+        run: ruff check src/ tests/ measure_hourly_limit.py measure_decision.py
 
       - name: Run Bandit security scan
         working-directory: ./ai-engine
@@ -115,6 +126,8 @@ jobs:
       - name: Initialize database
         run: |
           PGPASSWORD=gateway_secret_password psql -v ON_ERROR_STOP=1 -h localhost -U gateway_user -d payments_db -f scripts/init.sql
+          PGPASSWORD=gateway_secret_password psql -v ON_ERROR_STOP=1 -h localhost -U gateway_user -d payments_db -f scripts/migrations/003_operations.sql
+          PGPASSWORD=gateway_secret_password psql -v ON_ERROR_STOP=1 -h localhost -U gateway_user -d payments_db -f scripts/migrations/004_recovery.sql
 
       # Node.js tests
       - name: Setup Node.js
@@ -139,7 +152,9 @@ jobs:
           STRIPE_SECRET_KEY: sk_test_placeholder
           STRIPE_WEBHOOK_SECRET: whsec_placeholder
 
-      - name: Install ledger and run its unit tests
+      - name: Run ledger unit tests and Redis 7 delivery drills
+        env:
+          TEST_REDIS_URL: redis://localhost:6379
         run: |
           npm ci --prefix ledger-service
           npm --prefix ledger-service test
@@ -151,6 +166,12 @@ jobs:
           npm --prefix gateway run test:integration
           npm audit --prefix gateway --omit=dev --audit-level=high
           npm audit --prefix ledger-service --omit=dev --audit-level=high
+
+      - name: Restore a payment archive and resume an interrupted refund
+        env:
+          TEST_DATABASE_URL: postgresql://gateway_user:gateway_secret_password@127.0.0.1:5432/payments_db
+          TEST_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: npm --prefix gateway run test:restore
 
       # Python tests
       - name: Setup Python
@@ -166,19 +187,48 @@ jobs:
         working-directory: ./ai-engine
         run: pytest tests/ -v --tb=short
         env:
+          TEST_DATABASE_URL: postgresql://gateway_user:gateway_secret_password@localhost:5432/payments_db
           REDIS_URL: redis://localhost:6379
+          TEST_REDIS_URL: redis://localhost:6379
 
       - name: Exercise the payment pipeline with Redis 7
         env:
           TEST_DATABASE_URL: postgresql://gateway_user:gateway_secret_password@localhost:5432/payments_db
           TEST_REDIS_URL: redis://localhost:6379
-        run: npm --prefix gateway run test:pipeline
+        run: |
+          npm --prefix gateway run test:pipeline
+            python tests/integration/trace_pipeline.py
+
+      - name: Exercise merchant, payer and operator flows in Chrome
+        env:
+          TEST_DATABASE_URL: postgresql://gateway_user:gateway_secret_password@localhost:5432/payments_db
+          TEST_REDIS_URL: redis://localhost:6379
+        run: |
+          npm install --prefix tests/browser --no-save --ignore-scripts playwright-core@1.66.1
+          node tests/browser/operations.cjs
+
+  # ── Image Scan Job ──────────────────────────────────────────────────────
+  scan:
+    name: Scan Images
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Unfixed advisories are left out because nobody can act on them here.
+      - name: Fail on fixable high or critical findings
+        run: |
+          for service in gateway ledger-service ai-engine; do
+            docker build -q -t "scan/$service" "$service"
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy:/root/.cache \
+              aquasec/trivy:0.77.0 image -q --scanners vuln --ignore-unfixed \
+              --severity HIGH,CRITICAL --exit-code 1 "scan/$service"
+          done
 
   # ── Build & Push Job ────────────────────────────────────────────────────
   build:
     name: Build & Push Docker Images
     runs-on: ubuntu-latest
-    needs: test
+    needs: [test, scan]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
 
     permissions:

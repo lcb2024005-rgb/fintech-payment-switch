@@ -21,7 +21,7 @@ const server = app.listen(PORT, () => {
   });
 
   // Start outbox event dispatcher (polls Postgres, publishes to Redis)
-  outboxDispatcher.start();
+  if (process.env.DISPATCH_MODE !== 'external') outboxDispatcher.start();
 });
 
 // ── Graceful Shutdown ────────────────────────────────────────────────────────
@@ -43,6 +43,7 @@ const shutdown = async (signal) => {
 
       // Close Redis connection
       await redis.quit();
+      await require('./services/tracing').shutdown();
       logger.info('Redis connection closed');
 
       logger.info('Graceful shutdown complete');

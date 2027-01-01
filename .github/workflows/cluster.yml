@@ -1,0 +1,80 @@
+name: Kubernetes recovery drill
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/cluster.yml'
+      - 'infra/k8s/**'
+      - 'tests/integration/cluster-drill.sh'
+      - 'tests/load/cluster.cjs'
+      - 'tests/load/fraud.cjs'
+      - 'tests/load/promotion.cjs'
+      - 'tests/load/report.cjs'
+      - 'tests/load/driver.yaml'
+      - 'ai-engine/requirements.txt'
+      - '**/package-lock.json'
+      - 'scripts/**/*.sql'
+      - 'gateway/src/**'
+      - 'ai-engine/src/**'
+      - 'ledger-service/src/**'
+permissions:
+  contents: read
+concurrency:
+  group: cluster-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  drill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 32
+    env:
+      SWITCH_NAMESPACE: payments-drill
+      KUBECONFIG: ${{ github.workspace }}/../drill-kubeconfig
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Create an isolated three-node cluster
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://github.com/k3d-io/k3d/releases/download/v5.9.0/k3d-linux-amd64 -o /tmp/k3d
+          echo '06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0  /tmp/k3d' | sha256sum -c -
+          chmod +x /tmp/k3d
+          /tmp/k3d cluster create payment-drill --agents 2 --image rancher/k3s:v1.34.3-k3s1 \
+            --k3s-arg '--disable=traefik@server:*' --wait --timeout 180s
+          /tmp/k3d kubeconfig get payment-drill > "$KUBECONFIG.tmp"
+          mv "$KUBECONFIG.tmp" "$KUBECONFIG"
+          kubectl get nodes
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/v1.28.4/releases/cnpg-1.28.4.yaml -o /tmp/operator.yaml
+          echo '8f24b9163df8ff771fc398de885e6c4052f31a1289f921f9d23024eff5e8ebbe  /tmp/operator.yaml' | sha256sum -c -
+          kubectl apply --server-side -f /tmp/operator.yaml
+          kubectl -n cnpg-system rollout status deployment/cnpg-controller-manager --timeout=180s
+      - name: Build local images without registry credentials
+        run: |
+          for service in gateway ledger-service ai-engine; do
+            docker build -t "switch/$service:drill" "$service"
+          done
+          /tmp/k3d image import -c payment-drill switch/gateway:drill switch/ledger-service:drill switch/ai-engine:drill
+      - name: Bootstrap replicated PostgreSQL and deploy all workloads
+        run: bash infra/k8s/bootstrap.sh
+      - name: Load test and automatic primary promotion
+        run: bash tests/integration/cluster-drill.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: simulated-load-${{ github.run_id }}
+          path: ${{ runner.temp }}/results.json
+          if-no-files-found: ignore
+      - name: Report workload failures
+        if: failure()
+        run: |
+          kubectl -n cnpg-system get pods
+          kubectl -n "$SWITCH_NAMESPACE" get pods,deployments,hpa,cluster.postgresql.cnpg.io
+          kubectl -n "$SWITCH_NAMESPACE" get events --sort-by=.lastTimestamp | tail -40
+          kubectl -n "$SWITCH_NAMESPACE" logs job/bootstrap-switch-v4 --tail=20 || true
+      - name: Discard the isolated cluster
+        if: always()
+        run: if [ -x /tmp/k3d ]; then /tmp/k3d cluster delete payment-drill; fi

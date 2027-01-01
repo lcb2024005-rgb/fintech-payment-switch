@@ -29,6 +29,9 @@ async function register(req, res, next) {
   let client;
   try {
     const input = credentials(req.body);
+    if (config.publicSandbox && !/^[a-z0-9-]{8,40}@example\.test$/.test(input?.email || '')) {
+      return res.status(400).json({ error:'Use a disposable sandbox identity.' });
+    }
     if (!input || input.password.length < 8) {
       return res.status(400).json({ error: 'Provide an email and a password of 8 or more characters, up to 72 bytes' });
     }
@@ -95,4 +98,17 @@ async function refresh(req, res, next) {
   }
 }
 
-module.exports = { register, login, refresh };
+// Possession of the token is the authorization. Unknown or already revoked values
+// get the same reply, so the call is repeatable and reveals nothing.
+async function logout(req, res, next) {
+  const value = req.body?.refreshToken;
+  if (typeof value !== 'string' || !value) return res.status(400).json({ error: 'Missing refresh token' });
+  try {
+    await query('UPDATE refresh_tokens SET revoked=TRUE WHERE token_hash=$1 AND NOT revoked', [hash(value)]);
+    return res.json({ message: 'Signed out' });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+module.exports = { register, login, refresh, logout };

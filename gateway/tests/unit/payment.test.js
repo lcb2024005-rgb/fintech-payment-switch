@@ -24,6 +24,7 @@ jest.mock('../../src/services/paymentService', () => ({
 const { createPayment, getPayment, listPayments } = require('../../src/controllers/paymentController');
 const { createPaymentIntent } = require('../../src/services/paymentService');
 const { query } = require('../../src/config/database');
+const { inflight } = require('../../src/middleware/idempotency');
 
 describe('Payment Controller', () => {
   let req, res, next;
@@ -103,6 +104,44 @@ describe('Payment Controller', () => {
       expect(mockClient.release).toHaveBeenCalledTimes(1);
     });
 
+    test('overlapping retries wait for COMMIT and a lost commit reply does not cache success or failure', async () => {
+      mockQueries();
+      const normal = mockClient.query.getMockImplementation();
+      const committing = Promise.withResolvers();
+      const reply = Promise.withResolvers();
+      mockClient.query.mockImplementation((sql, ...args) => {
+        if (sql !== 'COMMIT') return normal(sql, ...args);
+        committing.resolve();
+        return reply.promise;
+      });
+      const first = createPayment(req,res,next);
+      await committing.promise;
+      const follower = createPayment(req,res,next);
+      expect(res.json).not.toHaveBeenCalled();
+      expect((await inflight.get()).values[0].value).toBe(1);
+      const error = new Error('Connection lost during COMMIT');
+      reply.reject(error);
+      await Promise.all([first,follower]);
+      expect((await inflight.get()).values[0].value).toBe(0);
+      expect(next.mock.calls).toEqual([[error],[error]]);
+      expect(res.status).not.toHaveBeenCalled();
+      expect(mockClient.release).toHaveBeenCalledTimes(1);
+      mockQueries();
+      await createPayment(req,res,next);
+      expect(mockClient.release).toHaveBeenCalledTimes(2);
+      expect(res.status).toHaveBeenCalledWith(201);
+    });
+
+    test('a disconnected caller does not prevent a matching caller receiving the committed response', async () => {
+      mockQueries();
+      const closed = { destroyed:true, status:jest.fn() };
+      await Promise.all([createPayment(req,closed,next),createPayment(req,res,next)]);
+      expect(closed.status).not.toHaveBeenCalled();
+      expect(next).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(201);
+      expect(mockClient.release).toHaveBeenCalledTimes(1);
+    });
+
     test.each([false, true])('forwards the original failure and releases the client (rollback fails: %s)', async (rollbackFails) => {
       const original = new Error('DB connection lost');
       mockClient.query.mockRejectedValueOnce(original);
@@ -117,6 +156,7 @@ describe('Payment Controller', () => {
 
       expect(mockClient.query.mock.calls).toEqual([['BEGIN'], ['ROLLBACK']]);
       expect(mockClient.release).toHaveBeenCalledTimes(1);
+      if (rollbackFails) expect(mockClient.release).toHaveBeenCalledWith(expect.any(Error));
       expect(next).toHaveBeenCalledTimes(1);
       expect(next.mock.calls[0][0]).toBe(original);
       expect(res.json).not.toHaveBeenCalled();
