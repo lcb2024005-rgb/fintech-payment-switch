@@ -66,6 +66,50 @@ register.registerMetric(new client.Gauge({
   },
 }));
 
+const PAYMENT_STATES = [
+  'pending', 'approved', 'processing', 'completed', 'settled', 'blocked', 'failed', 'canceled', 'refunded',
+];
+
+register.registerMetric(new client.Gauge({
+  name: 'payment_entries_by_state',
+  help: 'Unfinished payments and refunds of any age, and finished ones created in the last five minutes',
+  labelNames: ['status'],
+  async collect() {
+    const { rows } = await query(
+      // Each scrape must stay cheap as history grows, so finished work is counted over a short window.
+      `SELECT status, count(*)::int AS total FROM ledger_entries
+       WHERE type IN ('payment','refund') AND (status IN ('pending','approved','processing','completed')
+         OR created_at >= NOW() - INTERVAL '5 minutes') GROUP BY status`);
+    const counts = new Map(rows.map((row) => [row.status, Number(row.total)]));
+    for (const state of PAYMENT_STATES) {
+      this.set({ status: state }, counts.get(state) || 0);
+    }
+  },
+}));
+
+register.registerMetric(new client.Gauge({
+  name: 'payment_settlement_duration_seconds',
+  help: 'Payment creation to settlement duration quantiles over the last five minutes',
+  labelNames: ['quantile'],
+  async collect() {
+    const { rows: [row] } = await query(
+      `SELECT
+         percentile_cont(0.50) WITHIN GROUP (ORDER BY GREATEST(0, EXTRACT(epoch FROM (s.settled_at - l.created_at)))) AS p50,
+         percentile_cont(0.95) WITHIN GROUP (ORDER BY GREATEST(0, EXTRACT(epoch FROM (s.settled_at - l.created_at)))) AS p95,
+         percentile_cont(0.99) WITHIN GROUP (ORDER BY GREATEST(0, EXTRACT(epoch FROM (s.settled_at - l.created_at)))) AS p99,
+         count(*)::int AS total
+       FROM settlements s
+       JOIN ledger_entries l ON l.payment_id = s.payment_id
+       WHERE s.settled_at >= NOW() - INTERVAL '5 minutes'`);
+    this.reset();
+    if (Number(row?.total) > 0) {
+      this.set({ quantile: '0.5' }, Number(row.p50));
+      this.set({ quantile: '0.95' }, Number(row.p95));
+      this.set({ quantile: '0.99' }, Number(row.p99));
+    }
+  },
+}));
+
 // ── Health Check ─────────────────────────────────────────────────────────────
 router.get('/health', async (req, res) => {
   const [postgresOk, redisOk] = await Promise.all([

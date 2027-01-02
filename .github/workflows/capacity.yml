@@ -1,0 +1,117 @@
+name: Capacity test
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Load profile (full or smoke)
+        type: choice
+        default: full
+        options:
+          - full
+          - smoke
+      steps:
+        description: Optional comma-separated rates in payments/s (e.g. 20,40,80,120,160,200,250)
+        type: string
+        default: ''
+      step_seconds:
+        description: Optional duration per step in seconds
+        type: string
+        default: ''
+      settlement_p95_limit_ms:
+        description: Settlement p95 limit in ms for sustained classification
+        type: string
+        default: '5000'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: capacity-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  capacity:
+    name: Stepped capacity test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: gateway/package-lock.json
+
+      - name: Install gateway dependencies
+        run: npm ci --prefix gateway
+
+      - name: Start simulated stack via Docker Compose
+        run: |
+          set -euo pipefail
+          cp .env.example .env
+          echo "JWT_SECRET=$(openssl rand -hex 32)" >> .env
+          echo "NODE_ENV=development" >> .env
+          echo "PAYMENT_PROVIDER=simulated" >> .env
+          docker compose up --build -d
+          for i in $(seq 1 36); do
+            if curl -fsS http://127.0.0.1:3000/health | grep -q '"status":"ok"'; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Gateway did not become healthy in time"
+          docker compose ps
+          docker compose logs --tail=50
+          exit 1
+
+      - name: Run capacity test
+        env:
+          DATABASE_URL: postgresql://gateway_user:gateway_secret_password@127.0.0.1:5432/payments_db
+          INPUT_MODE: ${{ inputs.mode || 'full' }}
+          INPUT_STEPS: ${{ inputs.steps }}
+          INPUT_STEP_SECONDS: ${{ inputs.step_seconds }}
+          INPUT_P95_LIMIT: ${{ inputs.settlement_p95_limit_ms || '5000' }}
+        run: |
+          set -euo pipefail
+          JWT_SECRET="$(grep '^JWT_SECRET=' .env | tail -n 1 | cut -d= -f2-)"
+          export JWT_SECRET
+          args=(
+            "--mode=${INPUT_MODE}"
+            "--docker-stats"
+            "--prometheus-url=http://127.0.0.1:9090"
+            "--settlement-p95-limit-ms=${INPUT_P95_LIMIT}"
+            "--output-json=${RUNNER_TEMP}/capacity-results.json"
+            "--output-md=${RUNNER_TEMP}/capacity-results.md"
+          )
+          if [ -n "$INPUT_STEPS" ]; then
+            args+=("--steps=${INPUT_STEPS}")
+          fi
+          if [ -n "$INPUT_STEP_SECONDS" ]; then
+            args+=("--step-seconds=${INPUT_STEP_SECONDS}")
+          fi
+          node tests/load/capacity.cjs "${args[@]}"
+          cat "${RUNNER_TEMP}/capacity-results.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload capacity results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: capacity-results-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/capacity-results.json
+            ${{ runner.temp }}/capacity-results.md
+          if-no-files-found: ignore
+
+      - name: Collect logs on failure
+        if: failure()
+        run: |
+          docker compose ps || true
+          docker compose logs --tail=60 || true
+
+      - name: Tear down Compose stack
+        if: always()
+        run: docker compose down -v --remove-orphans || true

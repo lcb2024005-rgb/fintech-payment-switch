@@ -61,7 +61,7 @@ jobs:
 
       - name: Check sandbox exposure and optional tracing
         run: |
-          node --test tests/integration/exposure.test.cjs tests/load/fraud.test.cjs tests/load/promotion.test.cjs
+          node --test tests/integration/exposure.test.cjs tests/load/fraud.test.cjs tests/load/promotion.test.cjs tests/load/capacity.test.cjs
           docker compose -f docker-compose.yml -f compose.tracing.yml config --quiet
 
       # Python linting
