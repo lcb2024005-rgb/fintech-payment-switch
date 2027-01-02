@@ -48,7 +48,7 @@ def scans(node):
 def measure(conn, candidate, indexed):
     # Sixty existing dollars and the candidate dollar occupy the same hour.
     for limit, expected in ((60, True), (61, False)):
-        args = (candidate, limit)
+        args = {"id": candidate, "limit": limit}
         blocked = conn.execute(HOURLY_LIMIT_SQL, args).fetchone() is not None
         if blocked != expected:
             raise AssertionError(f"Unexpected decision at limit {limit}")

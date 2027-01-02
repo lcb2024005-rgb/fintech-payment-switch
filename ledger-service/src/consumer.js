@@ -9,7 +9,7 @@
 const Redis = require('ioredis');
 const config = require('./config');
 const logger = require('./logger');
-const { handleDelivery } = require('./delivery');
+const { handleBatch } = require('./delivery');
 
 let redis = null;
 let running = false;
@@ -105,9 +105,7 @@ const start = async () => {
       }
 
       for (const [, messages] of results) {
-        for (const delivery of messages) {
-          await handleDelivery(redis, config.ledgerStream, delivery);
-        }
+        await handleBatch(redis, config.ledgerStream, messages);
       }
     } catch (err) {
       if (!running) break;

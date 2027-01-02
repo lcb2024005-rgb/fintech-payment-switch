@@ -110,6 +110,7 @@ services:
       - REDIS_URL=${REDIS_URL:-redis://redis:6379}
       - FRAUD_THRESHOLD=${FRAUD_THRESHOLD:-0.85}
       - FALLBACK_THRESHOLD=${FALLBACK_THRESHOLD:-0.55}
+      - FRAUD_BATCH_SIZE=${FRAUD_BATCH_SIZE:-50}
       - HOURLY_SEND_LIMIT=${HOURLY_SEND_LIMIT:-10000}
       - AUTO_BLOCK_IP=${AUTO_BLOCK_IP:-false}
       - BLOCK_TTL=${BLOCK_TTL:-86400}
@@ -147,6 +148,7 @@ services:
       - DATABASE_URL=${DATABASE_URL:-postgresql://gateway_user:gateway_secret_password@postgres:5432/payments_db}
       - REDIS_URL=${REDIS_URL:-redis://redis:6379}
       - LEDGER_STREAM_NAME=${LEDGER_STREAM_NAME:-ledger:settlements}
+      - LEDGER_BATCH_SIZE=${LEDGER_BATCH_SIZE:-50}
       - LEDGER_CONSUMER_GROUP=${LEDGER_CONSUMER_GROUP:-settlement-group}
       - LOG_LEVEL=${LOG_LEVEL:-info}
     depends_on:
@@ -179,6 +181,7 @@ services:
       - ./scripts/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
       - ./scripts/migrations/003_operations.sql:/docker-entrypoint-initdb.d/03-operations.sql:ro
       - ./scripts/migrations/004_recovery.sql:/docker-entrypoint-initdb.d/04-recovery.sql:ro
+      - ./scripts/migrations/005_chargebacks.sql:/docker-entrypoint-initdb.d/05-chargebacks.sql:ro
     networks:
       - gateway-net
     restart: unless-stopped

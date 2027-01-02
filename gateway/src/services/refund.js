@@ -11,7 +11,7 @@ async function processRefund(id, expired = false, execute = query) {
     `SELECT r.*, p.stripe_payment_intent_id AS intent FROM ledger_entries r
      JOIN ledger_entries p ON p.payment_id=r.original_payment_id
      WHERE r.payment_id=$1 AND r.type='refund' AND r.status IN ('approved','processing')
-       AND r.metadata->>'flow'='v2' AND p.type='payment' AND p.status='settled'
+       AND r.metadata->>'flow'='v2' AND r.metadata->>'chargeback' IS NULL AND p.type='payment' AND p.status='settled'
        AND r.sender_id=p.recipient_id AND r.recipient_id=p.sender_id AND r.amount<=p.amount
        AND p.metadata->>'provider'=r.metadata->>'provider'`, [id]);
   if (!r) return;

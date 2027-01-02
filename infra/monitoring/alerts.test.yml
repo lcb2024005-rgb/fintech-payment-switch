@@ -180,3 +180,29 @@ tests:
           - exp_labels: {job: stream-publisher, severity: critical}
             exp_annotations:
               summary: No ready stream-publisher replica
+  # Money that could not be held and provider differences need a person.
+  - interval: 1m
+    input_series:
+      - series: 'payment_unfunded_chargebacks{instance="a"}'
+        values: '0 1 1 1 1 1 1 0'
+      - series: 'payment_provider_exceptions{instance="a"}'
+        values: '2+0x7'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: PaymentChargebackUnfunded
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: PaymentChargebackUnfunded
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: A chargeback is open and its amount could not be held
+      - eval_time: 7m
+        alertname: PaymentChargebackUnfunded
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: PaymentProviderMismatch
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: Provider records differ from the ledger

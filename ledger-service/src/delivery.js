@@ -18,14 +18,47 @@ const finalize = `
   return 1
 `;
 
-async function handleDelivery(redis, { name, consumerGroup, consumerName }, [messageId, fields]) {
+function read([messageId, fields]) {
   // Only the payment ID reaches settlement. Trace context is diagnostic.
   let paymentId, traceparent;
   for (let i = 0; i < fields.length; i += 2) {
     if (fields[i] === 'payment_id') paymentId = fields[i + 1];
     if (fields[i] === 'traceparent') traceparent = fields[i + 1];
   }
+  return { messageId, paymentId, traceparent };
+}
 
+// Post ordinary payments in one transaction. Refunds, repeats and anything the
+// batch refuses take the single path, which decides whether to retain them.
+async function handleBatch(redis, stream, deliveries) {
+  const items = deliveries.map(read);
+  const ids = [...new Set(items.map(item => item.paymentId).filter(settlement.isPaymentId))];
+  let posted = new Set();
+  if (ids.length > 1) {
+    const work = settlement.settleMany(ids);
+    const spans = items.filter(item => ids.includes(item.paymentId)).map(async item => {
+      // Record a span only for payments this batch posted.
+      if ((await work).has(item.paymentId)) await tracing.settle(item.traceparent, async () => true);
+    });
+    await Promise.all(spans);
+    posted = await work;
+  }
+  const done = items.filter(item => posted.has(item.paymentId));
+  if (done.length) {
+    const pipeline = redis.pipeline();
+    for (const { messageId } of done) {
+      pipeline.eval(finalize, 2, stream.name, stream.name + ':dlq',
+        stream.consumerGroup, stream.consumerName, messageId, 'processed');
+    }
+    for (const [error] of await pipeline.exec()) if (error) throw error;
+  }
+  for (const [index, item] of items.entries()) {
+    if (!posted.has(item.paymentId)) await handleDelivery(redis, stream, deliveries[index]);
+  }
+}
+
+async function handleDelivery(redis, { name, consumerGroup, consumerName }, delivery) {
+  const { messageId, paymentId, traceparent } = read(delivery);
   const valid = settlement.isPaymentId(paymentId);
   if (valid && !await tracing.settle(traceparent, () => settlement.settle({ payment_id: paymentId }))) {
     logger.warn('Settlement failed, retaining for recovery', { messageId });
@@ -36,4 +69,4 @@ async function handleDelivery(redis, { name, consumerGroup, consumerName }, [mes
   if (!finished) logger.debug('Settlement delivery no longer owned', { messageId });
 }
 
-module.exports = { handleDelivery };
+module.exports = { handleBatch, handleDelivery };

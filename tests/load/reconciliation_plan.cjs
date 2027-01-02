@@ -13,7 +13,7 @@ const schema = 'audit_plan_'+randomUUID().replaceAll('-','');
 const settled = 32768, open = 8192;
 
 async function seed() {
-  for (const file of ['init.sql','migrations/003_operations.sql','migrations/004_recovery.sql']) {
+  for (const file of ['init.sql','migrations/003_operations.sql','migrations/004_recovery.sql', 'migrations/005_chargebacks.sql']) {
     await db.query(readFileSync(path.resolve(__dirname,'../../scripts',file),'utf8'));
   }
   // Use the normal lifecycle triggers. Half of the open work still needs approval.

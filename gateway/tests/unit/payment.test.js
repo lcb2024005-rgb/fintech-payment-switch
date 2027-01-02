@@ -56,11 +56,11 @@ describe('Payment Controller', () => {
   });
 
   describe('createPayment', () => {
-    function mockQueries(wallets = 2, sufficient = true) {
+    function mockQueries(found = true, sufficient = true) {
       mockClient.query.mockImplementation(async sql => {
         if (sql.startsWith('INSERT INTO idempotency_keys')) return { rowCount: 1 };
         if (sql.startsWith('SELECT 1 FROM idempotency_keys')) return { rowCount: 0 };
-        if (sql.includes('FOR UPDATE')) return { rowCount: wallets, rows: [{ currency: 'USD' }] };
+        if (sql.includes('FOR UPDATE')) return { rows: found ? [{ currency: 'USD', recipient_currency: 'USD' }] : [] };
         if (sql.includes('AS sufficient')) return { rows: [{ sufficient }] };
         if (sql.includes('INSERT INTO ledger_entries')) return { rows: [{ created_at: new Date() }] };
         return { rows: [] };
@@ -82,8 +82,8 @@ describe('Payment Controller', () => {
       expect(res.status).toHaveBeenCalledWith(400);
     });
 
-    test.each([[1,true,404],[2,false,422]])('checks wallet count %s and funds %s', async (count, funds, code) => {
-      mockQueries(count,funds);
+    test.each([[false,true,404],[true,false,422]])('checks wallets found %s and funds %s', async (found, funds, code) => {
+      mockQueries(found,funds);
       await createPayment(req,res,next);
       expect(res.status).toHaveBeenCalledWith(code);
       expect(mockClient.query).toHaveBeenLastCalledWith('ROLLBACK');

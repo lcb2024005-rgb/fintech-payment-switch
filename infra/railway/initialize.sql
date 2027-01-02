@@ -9,3 +9,4 @@ SET ROLE switch_app;
 \i /switch-schema/init.sql
 \i /switch-schema/003_operations.sql
 \i /switch-schema/004_recovery.sql
+\i /switch-schema/005_chargebacks.sql

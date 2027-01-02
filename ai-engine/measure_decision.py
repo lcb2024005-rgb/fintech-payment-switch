@@ -22,7 +22,8 @@ ROUNDS = 128
 
 
 def seed(conn):
-    for name in ("init.sql", "migrations/003_operations.sql", "migrations/004_recovery.sql"):
+    for name in ("init.sql", "migrations/003_operations.sql", "migrations/004_recovery.sql",
+                 "migrations/005_chargebacks.sql"):
         conn.execute((SCRIPTS / name).read_text(encoding="utf-8"))
     senders, recipient = [uuid4() for _ in range(SENDERS)], uuid4()
     accounts = senders + [recipient]

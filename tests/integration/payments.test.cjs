@@ -45,6 +45,7 @@ before(async () => {
   await pool.query(operations);
   await pool.query(operations);
   await pool.query(fs.readFileSync(path.resolve(__dirname, '../../scripts/migrations/004_recovery.sql'), 'utf8'));
+  await pool.query(fs.readFileSync(path.resolve(__dirname, '../../scripts/migrations/005_chargebacks.sql'), 'utf8'));
   for (const id of [alice, bob, carol]) {
     await pool.query("INSERT INTO users(id,email,password_hash) VALUES($1,$2,'offline')", [id, id + '@example.test']);
     await pool.query('INSERT INTO wallets(user_id,balance) VALUES($1,$2)', [id, id === bob ? 0 : 100]);

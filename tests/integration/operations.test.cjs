@@ -54,7 +54,7 @@ async function fixture(admin=false) {
 const provider = params => ({...params,object:'refund',id:'re_'+params.metadata.refundId,currency:'usd',status:'succeeded'});
 before(async () => {
   await run('CREATE SCHEMA '+schema);
-  for (const file of ['init.sql','migrations/003_operations.sql', 'migrations/004_recovery.sql']) {
+  for (const file of ['init.sql','migrations/003_operations.sql', 'migrations/004_recovery.sql', 'migrations/005_chargebacks.sql']) {
     await run(readFileSync(path.join(root,'scripts',file),'utf8'));
   }
   await user(0,true,operator);

@@ -18,11 +18,15 @@ function createPayment(req, res, next) {
     if (config.provider === 'stripe-test' && /placeholder|replace_with/i.test(config.stripe.secretKey)) {
       return { status: 503, body: { error: 'Stripe test key is not configured' } };
     }
-    const wallets = await client.query(
-      `SELECT w.user_id, w.currency FROM wallets w JOIN users u ON u.id=w.user_id
-       WHERE w.user_id IN ($1,$2) AND u.is_active ORDER BY w.user_id FOR UPDATE OF w`, [senderId, recipientId]);
-    if (wallets.rowCount !== 2) return { status: 404, body: { error: 'Wallet not found' } };
-    if (wallets.rows.some(w => w.currency !== 'USD')) {
+    // Only the sender's funds are at stake here. Locking the recipient as well
+    // would make everyone paying one busy merchant wait for each other's commit.
+    const { rows: [wallet] } = await client.query(
+      `SELECT w.currency, r.currency AS recipient_currency FROM wallets w
+       JOIN users u ON u.id=w.user_id AND u.is_active
+       JOIN wallets r ON r.user_id=$2 JOIN users ru ON ru.id=r.user_id AND ru.is_active
+       WHERE w.user_id=$1 FOR UPDATE OF w`, [senderId, recipientId]);
+    if (!wallet) return { status: 404, body: { error: 'Wallet not found' } };
+    if (wallet.currency !== 'USD' || wallet.recipient_currency !== 'USD') {
       return { status: 422, body: { error: 'Currency mismatch' } };
     }
     const funds = await client.query(
@@ -58,6 +62,7 @@ const getPayment = async (req, res, next) => {
 
     const result = await query(
       `SELECT e.*, d.status AS dispute, d.refund_id AS dispute_refund_id,
+         (SELECT c.status FROM chargebacks c WHERE c.payment_id=e.payment_id ORDER BY c.opened_at DESC LIMIT 1) AS chargeback,
          e.amount - totals.committed AS refundable, totals.posted AS refunded, totals.pending
        FROM ledger_entries e LEFT JOIN payment_disputes d USING(payment_id)
        CROSS JOIN LATERAL (
@@ -95,7 +100,7 @@ const getPayment = async (req, res, next) => {
         originalPaymentId: entry.original_payment_id,
         ...(entry.type === 'payment' && entry.status === 'settled' && entry.metadata?.flow === 'v2' ? {
           refundable: entry.refundable, refunded: entry.refunded, refundPending: entry.pending,
-          dispute: entry.dispute, disputeRefundId: entry.dispute_refund_id,
+          chargeback: entry.chargeback, dispute: entry.dispute, disputeRefundId: entry.dispute_refund_id,
         } : {}),
         fraudScore: entry.fraud_score ? parseFloat(entry.fraud_score) : null,
         createdAt: entry.created_at,

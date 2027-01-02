@@ -32,6 +32,25 @@ Later [cluster drills](../cluster.md#reproduce-the-failure-drill) also break dow
 
 In a [follow-up experiment](https://github.com/lcb2024005-rgb/fintech-payment-switch/actions/runs/53089665044/job/164398041390) with three concurrent deliveries per fraud consumer, all 8,192 payments settled. The p95 values were 42.15 s before approval, 338 ms from approval to completion and 10.13 s from completion to settlement. Total p95 was 45.80 s and acceptance averaged 140.02/s. This failed to demonstrate an improvement. Fresh runners can have different CPU and storage performance, so the change alone cannot explain the difference. The default remains one delivery at a time. Use the configuration option to repeat the experiment on a fixed cluster.
 
+## Why the fraud queue fell behind
+
+Two local causes explained the queue. Neither was the model or the replicated commit.
+
+1. **The decision query read every sender's payments.** The worker prepared its statements while the tables were nearly empty and kept those plans as they grew. Without fresh statistics PostgreSQL also chose indexes that do not start with the sender. One captured decision discarded about 4,100 rows belonging to other payments, so each decision became slower as traffic rose. The query now looks up one payment by ID, always searches by sender and is planned on each use. A test fails if other senders add to its cost.
+2. **Wallet locks made unrelated work wait.** A fraud decision locked the sender's wallet, and accepting a payment locked the recipient's. Decisions now take a separate lock per sender. Acceptance locks only the sender.
+
+The fraud worker and ledger also handle up to 50 payments per commit. Batching alone looked like a fix, but it held wallet locks for longer and slowed acceptance from about 290 to 125 payments per second. The shorter queue came from fewer arrivals, so compare versions at the same arrival rate.
+
+The following runs used one Windows laptop with PostgreSQL 18.6, one synchronous standby, Redis, two of each worker and the simulated provider. Each row covers three runs of each version.
+
+| Load | Measure | Before (`c28876d`) | After |
+| --- | --- | ---: | ---: |
+| 6,144 payments paced at 200/s | Fraud stage p95 | 2.8–8.1 s | 0.31–0.38 s |
+| | Pending to settled p95 | 3.1–8.5 s | 0.9–1.1 s |
+| | HTTP p95 | 159–172 ms | 72–113 ms |
+
+Reconciliation found no issues. Without pacing, 8,192 payments took 61–66 s to settle before (three runs) and 29–34 s after (two runs). Acceptance then reaches about 430–590/s, which still exceeds what two fraud workers can decide, so a queue forms under a flat-out burst. These numbers are not comparable with the Kubernetes table. The drill has not yet run with these changes.
+
 ## Recovery evidence
 
 - The first run used a client inside a gateway container. The larger runs used a dedicated client pod, observed two ready gateways growing to five, and replaced one active stream publisher during the workload. The provider worker also has a CPU autoscaler. No provider scale-out is required for this test.

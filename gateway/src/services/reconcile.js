@@ -59,7 +59,7 @@ async function reconcile(db) {
       UNION ALL
       SELECT 'stalled payment',payment_id,NULL,NULL FROM ledger_entries
       WHERE type IN ('payment','refund') AND metadata->>'flow'='v2' AND status IN ('pending','approved','processing','completed')
-        AND created_at<NOW()-INTERVAL '15 minutes'
+        AND metadata->>'chargeback' IS NULL AND created_at<NOW()-INTERVAL '15 minutes'
       UNION ALL
       SELECT 'failed outbox event',id,NULL,NULL FROM outbox_events WHERE status='failed'
       UNION ALL
@@ -81,6 +81,16 @@ async function reconcile(db) {
       WHERE NOT EXISTS (
         SELECT 1 FROM outbox_events e WHERE (e.status='pending' OR e.status='failed')
           AND e.event_type=j.event_type AND e.payload->>'paymentId'=j.payment_id::text)
+      UNION ALL
+      -- A hold that is not placed yet has no ledger entry to require its job.
+      SELECT 'missing chargeback job',c.payment_id,NULL,NULL FROM chargebacks c
+      JOIN outbox_events e ON e.id=c.job_id WHERE c.status='open' AND e.status<>'pending'
+      UNION ALL
+      SELECT 'chargeback mismatch',c.payment_id,c.amount,h.amount FROM chargebacks c
+      LEFT JOIN ledger_entries h ON h.payment_id=c.hold_id
+      WHERE (c.status='lost' AND (h.status IS NULL OR h.status NOT IN ('completed','settled')))
+         OR (c.status='won' AND h.status<>'failed')
+         OR (h.payment_id IS NOT NULL AND (h.amount<>c.amount OR h.original_payment_id<>c.payment_id))
       UNION ALL
       SELECT 'missing wallet',u.id,NULL,NULL FROM users u LEFT JOIN wallets w ON w.user_id=u.id
       WHERE w.id IS NULL

@@ -3,9 +3,11 @@
 import asyncio
 import os
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
+import psycopg
 import pytest
 import redis.asyncio as aioredis
 
@@ -118,3 +120,104 @@ def test_exhaustion_retains_only_canonical_id_and_failure_stage(caplog):
 
     asyncio.run(run())
     assert "private-" not in caplog.text
+
+
+@asynccontextmanager
+async def batch(count):
+    """Several real deliveries. The database is replaced by a dictionary of decisions."""
+    payments = [str(uuid4()) for _ in range(count)]
+    async with delivery({"payment_id": payments[0]}) as (worker, first, _, dlq):
+        messages = [(first, {"payment_id": payments[0]})]
+        for payment in payments[1:]:
+            messages.append((await worker.redis.xadd(worker.stream_name, {"payment_id": payment}), {"payment_id": payment}))
+        await worker.redis.xreadgroup(worker.group_name, worker.consumer_name, {worker.stream_name: ">"}, count=count)
+        yield worker, payments, messages, dlq
+
+
+def snapshot(payment_id):
+    return SimpleNamespace(payment_id=payment_id, ip="unknown", timestamp=1000.0)
+
+
+async def lookup(ids):
+    return {payment_id: snapshot(payment_id) for payment_id in ids}
+
+
+def test_batch_shares_one_commit_and_acknowledges_every_delivery():
+    async def run():
+        async with batch(5) as (worker, payments, messages, dlq):
+            async def decide(items):
+                calls.append([item[0] for item in items])
+                return ["approved"] * len(items)
+
+            calls = []
+            with patch("src.worker.pending_payments", lookup), patch("src.worker.decide", decide), \
+                 patch("src.worker.score_transaction", return_value=SimpleNamespace(is_fraudulent=False, score=0.1)):
+                await worker._process_deliveries(messages)
+            assert calls == [payments]
+            assert await worker.redis.xlen(worker.stream_name) == 0
+            assert (await worker.redis.xpending(worker.stream_name, worker.group_name))["pending"] == 0
+            assert await worker.redis.exists(dlq) == 0
+
+    asyncio.run(run())
+
+
+def test_one_bad_payment_is_retried_alone_while_the_rest_finish():
+    async def run():
+        async with batch(4) as (worker, payments, messages, dlq):
+            bad, settled = payments[2], []
+
+            async def refuse(items):
+                raise psycopg.errors.CheckViolation("private-constraint")
+
+            async def one(payment_id, status, score):
+                if payment_id == bad:
+                    raise psycopg.errors.CheckViolation("private-constraint")
+                settled.append(payment_id)
+                return status
+
+            async def find(payment_id):
+                return snapshot(payment_id)
+
+            with patch("src.worker.pending_payments", lookup), patch("src.worker.decide", refuse), \
+                 patch("src.worker.pending_payment", find), patch("src.worker.update_transaction_status", one), \
+                 patch("src.worker.score_transaction", return_value=SimpleNamespace(is_fraudulent=False, score=0.1)):
+                await worker._process_deliveries(messages)
+            assert settled == [p for p in payments if p != bad]
+            left = await worker.redis.xpending_range(worker.stream_name, worker.group_name, "-", "+", 10)
+            assert [item["message_id"] for item in left] == [messages[2][0]]
+            assert await worker.redis.get(f"retry:{worker.stream_name}:{messages[2][0]}") == "1"
+            await worker.redis.delete(f"retry:{worker.stream_name}:{messages[2][0]}")
+
+    asyncio.run(run())
+
+
+def test_lost_database_keeps_the_batch_pending_without_using_up_retries():
+    async def run():
+        async with batch(3) as (worker, _, messages, dlq):
+            with patch("src.worker.pending_payments", side_effect=psycopg.OperationalError("private-host")), \
+                 pytest.raises(ConnectionError) as lost:
+                await worker._process_deliveries(messages)
+            assert "private-host" not in str(lost.value)
+            assert lost.value.__suppress_context__
+            assert (await worker.redis.xpending(worker.stream_name, worker.group_name))["pending"] == 3
+            for message_id, _ in messages:
+                assert await worker.redis.get(f"retry:{worker.stream_name}:{message_id}") is None
+            assert await worker.redis.exists(dlq) == 0
+
+    asyncio.run(run())
+
+
+def test_batch_cannot_acknowledge_a_reclaimed_delivery():
+    async def run():
+        async with batch(3) as (worker, _, messages, _dlq):
+            async def decide(items):
+                await worker.redis.xclaim(worker.stream_name, worker.group_name, "replacement", 0, [messages[1][0]])
+                return ["approved"] * len(items)
+
+            with patch("src.worker.pending_payments", lookup), patch("src.worker.decide", decide), \
+                 patch("src.worker.score_transaction", return_value=SimpleNamespace(is_fraudulent=False, score=0.1)):
+                await worker._process_deliveries(messages)
+            left = await worker.redis.xpending_range(worker.stream_name, worker.group_name, "-", "+", 10)
+            assert [(item["message_id"], item["consumer"]) for item in left] == [(messages[1][0], "replacement")]
+
+    asyncio.run(run())

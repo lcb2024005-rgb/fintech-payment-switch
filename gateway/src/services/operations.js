@@ -5,7 +5,7 @@ const lanes = require('./dispatchLanes');
 
 // A legacy payment finished at 'completed'. Only v2 entries continue to settlement.
 const overdue = `type IN ('payment','refund') AND metadata->>'flow'='v2' AND status IN ('approved','pending','processing','completed')
-  AND created_at < now() - interval '15 minutes'`;
+  AND metadata->>'chargeback' IS NULL AND created_at < now() - interval '15 minutes'`;
 
 // Take the oldest due row per lane. A future lease or retry is not overdue.
 const lagSeconds = ({ filter }) => `COALESCE((
@@ -43,6 +43,8 @@ async function snapshot() {
     query(`SELECT
       (SELECT count(*)::int FROM ledger_entries WHERE ${overdue}) AS stalled,
       (SELECT count(*)::int FROM outbox_events WHERE status='failed') AS failed,
+      (SELECT count(*)::int FROM chargebacks WHERE status='open' AND problem IS NOT NULL) AS unfunded,
+      (SELECT count(*)::int FROM provider_exceptions WHERE resolved_at IS NULL) AS exceptions,
       ${lagSeconds(lanes.charges)} AS charges,
       ${lagSeconds(lanes.streams)} AS streams`),
     Promise.all([
@@ -54,7 +56,7 @@ async function snapshot() {
     backlog(config.fraudStream.name),
     backlog(ledger),
   ]);
-  const { stalled, failed, charges, streams } = result.rows[0];
+  const { stalled, failed, unfunded, exceptions, charges, streams } = result.rows[0];
   const workers = { fraud: !!signals?.[0], ledger: !!signals?.[1] };
   const streamBacklog = { fraud: fraudQueue, ledger: ledgerQueue };
   const deadLetters = signals ? Number(signals[2]) + Number(signals[3]) : null;
@@ -70,11 +72,13 @@ async function snapshot() {
   }
   if (stalled) alerts.push(stalled + ' outstanding for over 15 minutes');
   if (failed) alerts.push(failed + ' quarantined provider jobs');
+  if (unfunded) alerts.push(unfunded + ' chargebacks without enough money held');
+  if (exceptions) alerts.push(exceptions + ' differences from provider records');
   if (charges > 60) alerts.push('Charges and refunds are up to ' + charges + ' seconds overdue');
   if (streams > 60) alerts.push('Stream publication is up to ' + streams + ' seconds overdue');
   if (deadLetters) alerts.push(deadLetters + ' messages in dead-letter queues');
   return {
-    stalled, failed, lag: Math.max(charges, streams), dispatchLagSeconds: { charges, streams },
+    stalled, failed, unfunded, exceptions, lag: Math.max(charges, streams), dispatchLagSeconds: { charges, streams },
     redis: !!(signals && fraudQueue && ledgerQueue), workers, streamBacklog, deadLetters, alerts, checkedAt: new Date(),
   };
 }

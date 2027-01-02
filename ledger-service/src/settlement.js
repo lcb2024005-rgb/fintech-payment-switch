@@ -81,6 +81,55 @@ async function settle({ payment_id: id }) {
   }
 }
 
+// Post several payments with one commit. Returns the IDs that this call settled.
+// Holding locks for a batch is safe because every writer takes payment rows
+// first and then wallets in user order. Skip rows that are not ready to post
+// without locking them, so this cannot hold a payment the fraud worker needs.
+async function settleMany(ids) {
+  const posted = new Set();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      `SELECT payment_id,sender_id,recipient_id FROM ledger_entries
+       WHERE payment_id=ANY($1::uuid[]) AND type='payment' AND status='completed' AND metadata->>'flow'='v2'
+         AND sender_id<>recipient_id AND currency='USD'
+         AND stripe_payment_intent_id IS NOT NULL AND fraud_score IS NOT NULL
+       ORDER BY payment_id FOR UPDATE`, [ids]);
+    const users = [...new Set(rows.flatMap(row => [row.sender_id, row.recipient_id]))];
+    const wallets = await client.query(
+      "SELECT user_id FROM wallets WHERE user_id=ANY($1::uuid[]) AND currency='USD' ORDER BY user_id FOR UPDATE", [users]);
+    const present = new Set(wallets.rows.map(row => row.user_id));
+    const ready = rows.filter(row => present.has(row.sender_id) && present.has(row.recipient_id))
+      .map(row => row.payment_id);
+    if (ready.length) {
+      // The unique payment ID still limits each transfer to one posting.
+      await client.query(
+        `INSERT INTO settlements(payment_id,sender_id,recipient_id,amount,currency,fraud_score)
+         SELECT payment_id,sender_id,recipient_id,amount,currency,fraud_score FROM ledger_entries
+         WHERE payment_id=ANY($1::uuid[])`, [ready]);
+      await client.query(
+        `UPDATE wallets w SET balance=w.balance+d.change FROM (
+           SELECT user_id,sum(change) AS change FROM (
+             SELECT sender_id AS user_id,-amount AS change FROM settlements WHERE payment_id=ANY($1::uuid[])
+             UNION ALL SELECT recipient_id,amount FROM settlements WHERE payment_id=ANY($1::uuid[])
+           ) legs GROUP BY user_id
+         ) d WHERE w.user_id=d.user_id`, [ready]);
+      await client.query(
+        "UPDATE ledger_entries SET status='settled' WHERE payment_id=ANY($1::uuid[])", [ready]);
+    }
+    await client.query('COMMIT');
+    for (const id of ready) posted.add(id);
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    // The caller retries each payment alone, so one bad row cannot hold up the rest.
+    logger.warn('Settlement batch rolled back', { size: ids.length, error: err.message });
+  } finally {
+    client.release();
+  }
+  return posted;
+}
+
 const healthCheck = async () => {
   try {
     await pool.query('SELECT 1');
@@ -98,4 +147,4 @@ const close = async () => {
   logger.info('PostgreSQL pool closed');
 };
 
-module.exports = { settle, isPaymentId, healthCheck, close, pool };
+module.exports = { settle, settleMany, isPaymentId, healthCheck, close, pool };

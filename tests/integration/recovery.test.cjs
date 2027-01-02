@@ -54,7 +54,7 @@ const receipt = id => ({id:'pi_recovered', metadata:{internal_payment_id:id}, cu
 beforeEach(async () => {
   messages.length = 0;
   await pool.query('CREATE SCHEMA ' + schema);
-  for (const file of ['init.sql','migrations/003_operations.sql','migrations/004_recovery.sql']) {
+  for (const file of ['init.sql','migrations/003_operations.sql','migrations/004_recovery.sql','migrations/005_chargebacks.sql']) {
     await pool.query(source(file));
   }
   for (const id of [alice,bob,reviewer,stranger]) {

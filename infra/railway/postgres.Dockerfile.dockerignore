@@ -2,4 +2,5 @@
 !scripts/init.sql
 !scripts/migrations/003_operations.sql
 !scripts/migrations/004_recovery.sql
+!scripts/migrations/005_chargebacks.sql
 !infra/railway/initialize.sql

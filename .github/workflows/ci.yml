@@ -128,6 +128,7 @@ jobs:
           PGPASSWORD=gateway_secret_password psql -v ON_ERROR_STOP=1 -h localhost -U gateway_user -d payments_db -f scripts/init.sql
           PGPASSWORD=gateway_secret_password psql -v ON_ERROR_STOP=1 -h localhost -U gateway_user -d payments_db -f scripts/migrations/003_operations.sql
           PGPASSWORD=gateway_secret_password psql -v ON_ERROR_STOP=1 -h localhost -U gateway_user -d payments_db -f scripts/migrations/004_recovery.sql
+          PGPASSWORD=gateway_secret_password psql -v ON_ERROR_STOP=1 -h localhost -U gateway_user -d payments_db -f scripts/migrations/005_chargebacks.sql
 
       # Node.js tests
       - name: Setup Node.js

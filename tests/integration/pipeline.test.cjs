@@ -157,6 +157,7 @@ test('HTTP → fraud worker → provider → ledger, with approved and blocked p
     await pool.query(fs.readFileSync(path.join(root,'scripts/init.sql'),'utf8'));
     await pool.query(fs.readFileSync(path.join(root,'scripts/migrations/003_operations.sql'),'utf8'));
     await pool.query(fs.readFileSync(path.join(root,'scripts/migrations/004_recovery.sql'),'utf8'));
+    await pool.query(fs.readFileSync(path.join(root,'scripts/migrations/005_chargebacks.sql'),'utf8'));
     await t.test('stream backlog covers unread and claimed work without mutating it',inspectBacklog);
     for (const id of [sender,recipient]) {
       await pool.query("INSERT INTO users(id,email,password_hash) VALUES($1,$2,'unused')",[id,id+'@example.test']);

@@ -150,7 +150,7 @@ The original first page sorted 10,000 top-ups. With the new query each source re
 
 ## Hourly limits for delayed payments
 
-The fraud worker checks the sender's approved, processing, completed and settled v2 payments using their creation times in PostgreSQL. Each decision locks the sender's wallet and reads a fresh snapshot after acquiring the lock. This serializes concurrent approvals while allowing different senders to proceed independently.
+The fraud worker checks the sender's approved, processing, completed and settled v2 payments using their creation times in PostgreSQL. Each decision takes an advisory lock for the sender and reads a fresh snapshot after acquiring it. This serializes concurrent approvals while allowing different senders to proceed independently. The lock is separate from the wallet, so a sender can submit another payment while earlier ones are being decided.
 
 An older payment may reach the worker after newer payments have already been approved. The worker checks every rolling hour containing the candidate, including windows ending at those later payments. An hour includes its end and excludes its start. Payments exactly 60 minutes apart never share a window. A total equal to the configured limit passes, and the rule applies only when a window contains at least two payments.
 
@@ -251,23 +251,27 @@ Prometheus evaluates the [alert rules](../infra/monitoring/payment-alerts.yml) a
 | `PaymentWorkerDown` | Check fraud and ledger heartbeats, Redis connectivity and worker logs. |
 | `PaymentStalled` | Run reconciliation, inspect the last event and check the corresponding consumer group. |
 | `PaymentDeliveryFailed` | Inspect dead letters and failed jobs. Find a verified provider receipt and keep unmatched cases reserved. |
+| `PaymentChargebackUnfunded` | Open the [chargeback list](operations.md#chargebacks) and recover the amount from the recipient. |
+| `PaymentProviderMismatch` | Investigate each [provider exception](operations.md#compare-with-the-provider). |
 | `PaymentMonitoringUnavailable` | Check gateway health and access to the database. |
 
 ## Upgrade
 
-For an existing v2 database, stop all writers, preserve the queues and take a restorable snapshot. Test on a staging copy first. For v1 start with [migration 002](payment-integrity.md#upgrading-an-existing-database). Fresh Compose volumes run `scripts/init.sql`, then migrations 003 and 004. Run both migrations manually after the base schema if provisioning without Compose.
+For an existing v2 database, stop all writers, preserve the queues and take a restorable snapshot. Test on a staging copy first. For v1 start with [migration 002](payment-integrity.md#upgrading-an-existing-database). Fresh Compose volumes run `scripts/init.sql`, then migrations 003, 004 and 005. Run all three migrations manually after the base schema if provisioning without Compose.
 
 ```powershell
 psql "$env:DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/migrations/003_operations.sql
 if ($LASTEXITCODE -ne 0) { throw 'Migration 003 failed' }
 psql "$env:DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/migrations/004_recovery.sql
 if ($LASTEXITCODE -ne 0) { throw 'Migration 004 failed' }
+psql "$env:DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/migrations/005_chargebacks.sql
+if ($LASTEXITCODE -ne 0) { throw 'Migration 005 failed' }
 npm.cmd --prefix gateway run reconcile
 ```
 
-Both migrations are transactional and repeatable. Migration 004 installs the history and transition checks and takes table locks. When it first creates `payment_events`, it adds one `snapshot: true` observation for each existing v2 transfer. Its timestamp is the migration time. Rerunning 004 leaves existing history tables intact, even if empty. It resumes lookups for processing charges and refunds with known provider references and retires stale failed jobs for final outcomes. Unknown creates stay quarantined. Investigate reconciliation output before resuming. Deploy all writers together. Rolling back after new postings requires reconciling the snapshot with intervening provider activity and refunds.
+The migrations are transactional and repeatable. Migration 005 adds two tables for [chargebacks and provider exceptions](operations.md#chargebacks). Migration 004 installs the history and transition checks and takes table locks. When it first creates `payment_events`, it adds one `snapshot: true` observation for each existing v2 transfer. Its timestamp is the migration time. Rerunning 004 leaves existing history tables intact, even if empty. It resumes lookups for processing charges and refunds with known provider references and retires stale failed jobs for final outcomes. Unknown creates stay quarantined. Investigate reconciliation output before resuming. Deploy all writers together. Rolling back after new postings requires reconciling the snapshot with intervening provider activity and refunds.
 
-The SQL triggers guard against application mistakes. The demo shares a database owner across services. Administrative access can bypass these controls. Protect the database and use only disposable test funds.
+The SQL triggers guard against application mistakes. By default the demo shares a database owner across services. [Separate logins](operations.md#separate-database-logins) are optional. Administrative access can bypass these controls. Protect the database and use only disposable test funds.
 
 If an earlier draft of migration 004 is installed, rerun the updated migration with writers stopped before starting the new gateway. Reconciliation uses the same `valid_transfer_step` SQL function as the payment and refund triggers. Allow time to build the sender and time index on large payment histories.
 

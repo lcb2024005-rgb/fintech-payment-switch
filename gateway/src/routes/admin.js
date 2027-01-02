@@ -1,6 +1,6 @@
 const { Router } = require('express');
 const { authenticate } = require('../middleware/auth');
-const { idempotency } = require('../middleware/idempotency');
+const { idempotency, transact } = require('../middleware/idempotency');
 const cases = require('../controllers/caseController');
 const { query } = require('../config/database');
 const { snapshot, overdue } = require('../services/operations');
@@ -65,6 +65,47 @@ router.get('/reconciliation', async (req, res, next) => {
     const issues = await reconcile({ query });
     res.json({ issues, count: Number(issues[0]?.issue_count || 0), checkedAt: new Date() });
   } catch (err) { next(err); }
+});
+
+// Newest last, so the oldest unresolved case is always on the first page.
+router.get('/chargebacks', async (req, res, next) => {
+  try {
+    const { rows } = await query(
+      `SELECT c.id, c.payment_id AS "paymentId", c.amount, c.reason, c.status, c.problem, h.status AS hold,
+         c.evidence_due AS "evidenceDue", c.opened_at AS "openedAt", c.closed_at AS "closedAt"
+       FROM chargebacks c LEFT JOIN ledger_entries h ON h.payment_id=c.hold_id
+       ORDER BY c.status<>'open', c.opened_at, c.id LIMIT 100`);
+    res.json({ chargebacks: rows });
+  } catch (err) { next(err); }
+});
+
+router.get('/provider-exceptions', async (req, res, next) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, kind, reference, payment_id AS "paymentId", detected_at AS "detectedAt"
+       FROM provider_exceptions WHERE resolved_at IS NULL ORDER BY id LIMIT 100`);
+    res.json({ exceptions: rows });
+  } catch (err) { next(err); }
+});
+
+router.post('/provider-exceptions/:id/resolve', idempotency, (req, res, next) => {
+  const { id } = req.params;
+  const note = typeof req.body?.note === 'string' ? req.body.note.trim() : '';
+  if (!/^[1-9]\d{0,17}$/.test(id) || !note || note.length > 500 || note.includes('\0')) {
+    return res.status(400).json({ error: 'Supply a note of up to 500 characters' });
+  }
+  return transact(req, res, next, 'resolve', async db => {
+    const { rows: [item] } = await db.query(
+      `SELECT x.resolved_at, $2::uuid IN (e.sender_id,e.recipient_id) AS involved
+       FROM provider_exceptions x LEFT JOIN ledger_entries e USING(payment_id)
+       WHERE x.id=$1 FOR UPDATE OF x`, [id, req.user.id]);
+    if (!item) return { status: 404, body: { error: 'Exception not found' } };
+    if (item.involved) return { status: 403, body: { error: 'Another operator must review this payment' } };
+    if (item.resolved_at) return { status: 409, body: { error: 'This exception is already resolved' } };
+    await db.query('UPDATE provider_exceptions SET resolved_by=$2,resolved_at=now(),resolution=$3 WHERE id=$1',
+      [id, req.user.id, note]);
+    return { status: 200, body: { resolved: true } };
+  }, id);
 });
 
 router.post('/payments/:id/review', idempotency, cases.review);
