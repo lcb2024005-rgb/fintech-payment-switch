@@ -105,3 +105,25 @@ test('after cutover a top-up adds to the opening and rerunning cannot hide cache
     { issue:'wallet balance mismatch', id:empty, actual:'0.01', expected:'0', issue_count:'1' },
   ]);
 });
+
+test('reconciliation flags a movement whose journal entry is missing or differs', async () => {
+  await db.query('UPDATE wallets SET balance=0 WHERE user_id=$1', [empty]);
+  await db.query('BEGIN');
+  try {
+    // A data-only restore can load receipts without firing the triggers. The
+    // cached balances then still agree with the incomplete journal.
+    await db.query('SET LOCAL session_replication_role=replica');
+    const [{ payment_id: lost }] = await rows(`INSERT INTO ledger_entries(payment_id,recipient_id,amount,type,status,created_at)
+      VALUES(gen_random_uuid(),$1,3,'topup','completed',clock_timestamp()) RETURNING payment_id`, payer);
+    const [{ payment_id: changed }] = await rows(`UPDATE ledger_entries SET amount=1.02
+      WHERE type='topup' AND amount=1.01 RETURNING payment_id`);
+    const found = (await reconcile(db)).map(({ issue, id, actual, expected }) => ({ issue, id, actual, expected }));
+    assert.deepEqual(found.sort((a, b) => a.expected - b.expected), [
+      { issue:'journal mismatch', id:changed, actual:'1.01', expected:'1.02' },
+      { issue:'journal mismatch', id:lost, actual:null, expected:'3.00' },
+    ]);
+  } finally {
+    await db.query('ROLLBACK');
+  }
+  assert.deepEqual(await reconcile(db), []);
+});
