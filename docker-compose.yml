@@ -227,6 +227,39 @@ services:
       - gateway-net
     restart: unless-stopped
 
+  # ── Grafana Dashboard (optional profile) ─────────────────────────────────
+  # Start with: GRAFANA_ADMIN_PASSWORD=<your-password> docker compose --profile grafana up -d grafana
+  grafana:
+    image: grafana/grafana-oss:11.6.0
+    container_name: fintech-grafana
+    profiles: ["grafana"]
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3002}:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-}
+      - GF_AUTH_ANONYMOUS_ENABLED=false
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_SECURITY_DISABLE_GRAVATAR=true
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$$GF_SECURITY_ADMIN_PASSWORD" ] || [ "$$GF_SECURITY_ADMIN_PASSWORD" = "admin" ]; then
+          echo "Set GRAFANA_ADMIN_PASSWORD to a non-default password before starting Grafana." >&2
+          exit 1
+        fi
+        exec /run.sh
+    volumes:
+      - ./infra/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+    networks:
+      - gateway-net
+    restart: unless-stopped
+
 # ── Networks ─────────────────────────────────────────────────────────────────
 networks:
   gateway-net:
@@ -241,3 +274,5 @@ volumes:
     name: fintech-redis-data
   prometheus-data:
     name: fintech-prometheus-data
+  grafana-data:
+    name: fintech-grafana-data
