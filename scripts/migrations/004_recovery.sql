@@ -25,8 +25,8 @@ CREATE INDEX IF NOT EXISTS statement_funding
   ON ledger_entries(recipient_id,COALESCE(created_at,'-infinity'::timestamptz) DESC,payment_id DESC)
   WHERE type='topup' AND status='completed';
 
--- Derive two immutable signed legs from each committed movement. The NULL
--- user is the funding clearing account opposite each simulated credit.
+-- Historical projection of movements, including those before migration 007.
+-- The stored journal is separate. NULL represents simulated external funding.
 CREATE OR REPLACE VIEW account_postings AS
   SELECT s.payment_id,s.sender_id AS user_id,-s.amount AS amount,s.currency,s.settled_at AS posted_at
     FROM settlements s

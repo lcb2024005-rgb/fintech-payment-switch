@@ -1,12 +1,8 @@
 async function reconcile(db) {
   const { rows } = await db.query(`
-    WITH movements AS (
-      SELECT recipient_id AS user_id, currency, amount FROM ledger_entries
-        WHERE type='topup' AND status='completed'
-      UNION ALL SELECT sender_id,currency,-amount FROM settlements
-      UNION ALL SELECT recipient_id,currency,amount FROM settlements
-    ), expected AS (
-      SELECT user_id,currency,SUM(amount) AS balance FROM movements GROUP BY user_id,currency
+    WITH expected AS (
+      SELECT user_id,'USD' AS currency,SUM(amount) AS balance
+      FROM journal_postings WHERE user_id IS NOT NULL GROUP BY user_id
     ), required_jobs AS (
       SELECT payment_id, CASE
         WHEN status='pending' THEN 'fraud_check'

@@ -230,6 +230,9 @@ test('wallet ownership and duplicate top-ups', async () => {
   const wallet = await pool.query('SELECT id FROM wallets WHERE user_id=$1',[bob]);
   assert.equal((await topup(wallet.rows[0].id)).status,200);
   assert.equal(await balance(bob),'2.24');
+  const legs = await pool.query(`SELECT p.user_id,p.amount FROM journal_postings p JOIN ledger_entries l USING(payment_id)
+    WHERE l.recipient_id=$1 AND l.type='topup' ORDER BY p.amount`, [bob]);
+  assert.deepEqual(legs.rows, [{user_id:null,amount:'-1.01'}, {user_id:bob,amount:'1.01'}]);
 });
 
 test('reconciliation detects offsetting errors invisible in the global balance', async () => {

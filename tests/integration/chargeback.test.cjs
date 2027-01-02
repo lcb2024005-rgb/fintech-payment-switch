@@ -117,6 +117,8 @@ test('a lost chargeback holds the money, then returns it to the payer exactly on
   const { hold_id: hold, status } = await item(d.id);
   assert.equal(status, 'lost');
   await Promise.all([ledger.settle({ payment_id: hold }), ledger.settle({ payment_id: hold })]);
+  const legs = await run('SELECT user_id,amount FROM journal_postings WHERE payment_id=$1 ORDER BY amount', hold);
+  assert.deepEqual(legs.rows, [{user_id:merchant,amount:'-50.00'}, {user_id:payer,amount:'50.00'}]);
   assert.deepEqual(await balances(payer, merchant), ['100.00', '0.00']);
   await work();
   assert.deepEqual(await balances(payer, merchant), ['100.00', '0.00']);
@@ -131,6 +133,7 @@ test('a won chargeback releases the hold', async () => {
   d.status = 'won';
   await work();
   assert.equal((await item(d.id)).status, 'won');
+  assert.equal((await run('SELECT * FROM journal_entries WHERE payment_id=$1', (await item(d.id)).hold_id)).rowCount, 0);
   const wallet = await request(app).get('/api/v1/wallets/' + merchant).set('Authorization', auth(merchant)).expect(200);
   assert.equal(wallet.body.wallet.availableBalance, 50);
   await clean();
@@ -246,7 +249,9 @@ test('each service role can do its own job and nothing that forges money', async
     try {
       await db.query('BEGIN');
       await db.query('SET LOCAL ROLE ' + role);
-      return await db.query(sql, args);
+      const result = await db.query(sql, args);
+      await db.query('SET CONSTRAINTS ALL IMMEDIATE');
+      return result;
     } finally {
       await db.query('ROLLBACK');
       db.release();
@@ -272,7 +277,12 @@ test('each service role can do its own job and nothing that forges money', async
   await denied('switch_ledger', 'UPDATE ledger_entries SET fraud_score=0 WHERE payment_id=$1', id);
   for (const role of ['switch_gateway', 'switch_fraud', 'switch_ledger']) {
     await denied(role, 'DELETE FROM payment_events');
+    for (const table of ['ledger_accounts','journal_entries','postings']) {
+      await denied(role, 'INSERT INTO ' + table + ' DEFAULT VALUES');
+      await denied(role, 'SELECT * FROM ' + table);
+    }
   }
+  await denied('switch_fraud', 'SELECT * FROM journal_postings');
 });
 
 test('paying a merchant does not wait for that merchant\'s wallet lock', async () => {

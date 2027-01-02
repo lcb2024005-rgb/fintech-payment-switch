@@ -855,6 +855,12 @@ test('partial refunds reserve the original recipient’s money and post only onc
   assert.equal(await bobFunds(),10);
   assert.equal((await get(alice,'/payments/'+id)).body.payment.originalPaymentId,original);
   assert.equal((await one('SELECT count(*) FROM settlements')).count,'2');
+  const legs = await pool.query(`SELECT payment_id,user_id,amount FROM journal_postings
+    WHERE payment_id IN ($1,$2) ORDER BY amount`, [original,id]);
+  assert.deepEqual(legs.rows, [
+    {payment_id:original,user_id:alice,amount:'-12.34'}, {payment_id:id,user_id:bob,amount:'-2.34'},
+    {payment_id:id,user_id:alice,amount:'2.34'}, {payment_id:original,user_id:bob,amount:'12.34'},
+  ]);
   assert.deepEqual(await require('../../scripts/reconcile_ledger').reconcile(pool),[]);
 });
 
@@ -871,6 +877,9 @@ test('independent refunds cannot overrun a payment even when the wallet has spar
   }
   assert.equal(await bobFunds(),100);
   assert.equal(await available(),100);
+  const returned = await pool.query(`SELECT user_id,sum(p.amount) AS net FROM journal_postings p
+    JOIN ledger_entries l USING(payment_id) WHERE l.original_payment_id=$1 GROUP BY user_id ORDER BY net`, [original]);
+  assert.deepEqual(returned.rows, [{user_id:bob,net:'-12.34'}, {user_id:alice,net:'12.34'}]);
   assert.deepEqual(await require('../../scripts/reconcile_ledger').reconcile(pool),[]);
 });
 

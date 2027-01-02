@@ -105,7 +105,7 @@ Wait-DemoSettlement $r.refund.id
 - `GET /wallets/:id/statement` returns signed decimal strings. Pass the last response's `next` value as `before` for the next page. The query orders by posting timestamp and payment ID. Pending reservations are visible on the balance endpoint.
 - To cancel before approval, send `POST /payments/:id/cancel` as the sender with a new idempotency key. The cancellation and the fraud decision compete for the same row. A later cancellation receives `409`. Only the winner can change the state.
 
-The `account_postings` view projects two signed legs per settlement. Every top-up debits a clearing account with a null user ID. The independent reconciler reads the original top-ups and settlements, checks wallet totals and validates refund direction, caps and reservations.
+The [USD journal](payment-integrity.md#double-entry-ledger) stores two signed postings per movement. Reconciliation reads `journal_postings` to rebuild balances, then checks settlement receipts, refund direction, caps and reservations. The historical benchmark below predates the journal.
 
 ## Full reconciliation benchmark
 
@@ -257,7 +257,9 @@ Prometheus evaluates the [alert rules](../infra/monitoring/payment-alerts.yml) a
 
 ## Upgrade
 
-For an existing v2 database, stop all writers, preserve the queues and take a restorable snapshot. Test on a staging copy first. For v1 start with [migration 002](payment-integrity.md#upgrading-an-existing-database). Fresh Compose volumes run `scripts/init.sql`, then migrations 003, 004 and 005. Run all three migrations manually after the base schema if provisioning without Compose.
+For an existing v2 database, stop all writers, preserve the queues and take a restorable snapshot. Test on a staging copy first. For v1 start with [migration 002](payment-integrity.md#upgrading-an-existing-database). Use PostgreSQL 15 or newer. Fresh Compose volumes run `scripts/init.sql` (including the journal), then migrations 003, 004 and 005. Run all three migrations manually after the base schema if provisioning without Compose.
+
+For existing volumes apply missing migrations through 005. Run the **old** reconciler against the paused database and check balances against independent records before installing [007](../scripts/migrations/007_journal.sql). Investigate any discrepancies first. The migration trusts the cached USD balances at cutover. It cannot prove that older movements were correct. Optional [006](operations.md#separate-database-logins) can run before or after 007.
 
 ```powershell
 psql "$env:DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/migrations/003_operations.sql
@@ -266,8 +268,14 @@ psql "$env:DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/migrations/004_recovery.s
 if ($LASTEXITCODE -ne 0) { throw 'Migration 004 failed' }
 psql "$env:DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/migrations/005_chargebacks.sql
 if ($LASTEXITCODE -ne 0) { throw 'Migration 005 failed' }
+
+# After verifying the old balances, run as schema owner with writers still paused.
+psql "$env:DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/migrations/007_journal.sql
+if ($LASTEXITCODE -ne 0) { throw 'Migration 007 failed' }
 npm.cmd --prefix gateway run reconcile
 ```
+
+Migration 007 locks the source tables and creates a wallet account for each user with a wallet. It pairs each nonzero balance with a debit to external funding. Zero balances need no entry. Historical receipts remain available and are never replayed. The external account marks the completed cutover so rerunning cannot hide later drift. Allow time and disk space for the opening writes. Check the new reconciler, compare wallet totals with the snapshot and resume the upgraded services together only after investigating any differences.
 
 The migrations are transactional and repeatable. Migration 005 adds two tables for [chargebacks and provider exceptions](operations.md#chargebacks). Migration 004 installs the history and transition checks and takes table locks. When it first creates `payment_events`, it adds one `snapshot: true` observation for each existing v2 transfer. Its timestamp is the migration time. Rerunning 004 leaves existing history tables intact, even if empty. It resumes lookups for processing charges and refunds with known provider references and retires stale failed jobs for final outcomes. Unknown creates stay quarantined. Investigate reconciliation output before resuming. Deploy all writers together. Rolling back after new postings requires reconciling the snapshot with intervening provider activity and refunds.
 

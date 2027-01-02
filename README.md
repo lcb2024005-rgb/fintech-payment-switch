@@ -30,7 +30,7 @@ Choose **Open test wallet**, then **Send money**. Select **Sam Rivera** and send
 | A large transfer is split to stay under the fraud threshold | **Hourly send limit.** The fraud worker locks the sender's wallet and totals approved payments before approving another. Parallel workers cannot each approve a part. |
 | Two opposing transfers deadlock | Wallets are always locked in `user_id` order. |
 | Floating-point money errors | Strict decimal parsing into integer cents at the API boundary; `NUMERIC` in PostgreSQL. |
-| Silent ledger drift or missing work after a restore | A read-only **reconciler** rebuilds balances, checks payment and refund histories and verifies each open transfer's next job. The [restore drill](docs/recovery.md#postgresql-restore-drill) detects an incomplete refund timeline even when the wallets balance. |
+| Silent ledger drift or missing work after a restore | A read-only **reconciler** rebuilds balances from the [double-entry journal](docs/payment-integrity.md#double-entry-ledger), checks histories and verifies each open transfer's next job. Existing databases need [migration 007](docs/recovery.md#upgrade). |
 | A signed webhook arrives before the charge response | A durable inbox deduplicates events and matches the independently bound intent ID and amount. |
 | A worker disappears after calling the provider | After the lease expires, a [replacement worker](docs/recovery.md#provider-worker-crash-drill) retries with the original key within the create window. Workers poll known references and send expired unknown outcomes to audited review. |
 | A slow provider blocks delivery | Separate, horizontally scalable publishers and charge workers claim disjoint sets of jobs with `SKIP LOCKED`. |

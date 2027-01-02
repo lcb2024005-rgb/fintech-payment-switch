@@ -55,7 +55,7 @@ function pgTool(tool, args, input) {
 
 async function compareCopies() {
   for (const table of ['users','wallets','ledger_entries','settlements','payment_events','payment_activity',
-    'idempotency_keys','outbox_events','account_postings']) {
+    'idempotency_keys','outbox_events','account_postings','ledger_accounts','journal_entries','postings']) {
     const a = source+'.'+table, b = schema+'.'+table;
     const mismatch = await pool.query(`(TABLE ${a} EXCEPT ALL TABLE ${b})
       UNION ALL (TABLE ${b} EXCEPT ALL TABLE ${a}) LIMIT 1`);
