@@ -29,7 +29,10 @@ def seed(conn):
     accounts = senders + [recipient]
     conn.execute("""INSERT INTO users(id,email,password_hash)
         SELECT id,id::text||'@example.test','unused' FROM unnest(%s::uuid[]) id""", (accounts,))
-    conn.execute("INSERT INTO wallets(user_id,balance) SELECT id,100 FROM unnest(%s::uuid[]) id", (accounts,))
+    conn.execute("""WITH funded AS (
+        INSERT INTO wallets(user_id,balance) SELECT id,100 FROM unnest(%s::uuid[]) id RETURNING user_id,balance
+        ) INSERT INTO ledger_entries(payment_id,recipient_id,amount,type,status)
+          SELECT gen_random_uuid(),user_id,balance,'topup','completed' FROM funded""", (accounts,))
     rows = [(str(uuid4()), sender, recipient, i) for i in range(ROUNDS + 1) for sender in senders]
     with conn.cursor() as cur:
         cur.executemany("""INSERT INTO ledger_entries(payment_id,sender_id,recipient_id,amount,type,status,metadata,created_at)

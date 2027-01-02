@@ -72,7 +72,7 @@
     {
       "id": 5,
       "type": "timeseries",
-      "title": "Payments by State",
+      "title": "Payments by State (unfinished, or created in the last 5 min)",
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 10 },
       "fieldConfig": {
@@ -90,7 +90,7 @@
     {
       "id": 6,
       "type": "timeseries",
-      "title": "Settlement Time (last 1h quantiles)",
+      "title": "Settlement Time (last 5 min quantiles)",
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 10 },
       "fieldConfig": {

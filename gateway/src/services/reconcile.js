@@ -1,12 +1,8 @@
 async function reconcile(db) {
   const { rows } = await db.query(`
-    WITH movements AS (
-      SELECT recipient_id AS user_id, currency, amount FROM ledger_entries
-        WHERE type='topup' AND status='completed'
-      UNION ALL SELECT sender_id,currency,-amount FROM settlements
-      UNION ALL SELECT recipient_id,currency,amount FROM settlements
-    ), expected AS (
-      SELECT user_id,currency,SUM(amount) AS balance FROM movements GROUP BY user_id,currency
+    WITH expected AS (
+      SELECT user_id,'USD' AS currency,SUM(amount) AS balance
+      FROM journal_postings WHERE user_id IS NOT NULL GROUP BY user_id
     ), required_jobs AS (
       SELECT payment_id, CASE
         WHEN status='pending' THEN 'fraud_check'
@@ -26,6 +22,19 @@ async function reconcile(db) {
         w.balance AS actual, COALESCE(e.balance,0) AS expected
       FROM wallets w FULL JOIN expected e USING(user_id,currency)
       WHERE w.balance IS DISTINCT FROM COALESCE(e.balance,0)
+      UNION ALL
+      -- Compare both legs with the receipt. Movements before the opening
+      -- balances were created have no entry of their own.
+      SELECT 'journal mismatch',m.payment_id,c.amount,m.amount FROM (
+        SELECT payment_id,sender_id,recipient_id,amount,settled_at AS moved_at FROM settlements
+        UNION ALL SELECT payment_id,NULL,recipient_id,amount,created_at FROM ledger_entries
+          WHERE type='topup' AND status='completed'
+      ) m LEFT JOIN journal_postings c ON c.payment_id=m.payment_id AND c.amount>0
+        LEFT JOIN journal_postings d ON d.payment_id=m.payment_id AND d.amount<0
+      WHERE (c.payment_id IS NULL AND m.moved_at>(
+          SELECT COALESCE(max(posted_at),'-infinity') FROM journal_postings WHERE opening_user_id IS NOT NULL))
+        OR (c.payment_id IS NOT NULL AND (c.user_id,c.amount,d.user_id,d.amount)
+          IS DISTINCT FROM (m.recipient_id,m.amount,m.sender_id,-m.amount))
       UNION ALL
       SELECT 'settlement mismatch', COALESCE(s.payment_id,l.payment_id),s.amount,l.amount
       FROM settlements s FULL JOIN ledger_entries l USING(payment_id)

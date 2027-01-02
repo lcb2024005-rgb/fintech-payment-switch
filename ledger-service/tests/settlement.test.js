@@ -41,6 +41,7 @@ function scriptClient({ entry, walletCount = 2, fail } = {}) {
       if (fail && fail.test(sql)) throw new Error('simulated failure');
       if (/FROM ledger_entries/.test(sql)) return { rows: entry ? [entry] : [], rowCount: entry ? 1 : 0 };
       if (/FROM wallets/.test(sql)) return { rows: [], rowCount: walletCount };
+      if (/UPDATE wallets/.test(sql)) return { rows: [], rowCount: walletCount };
       return { rows: [], rowCount: 1 };
     },
     release() { released += 1; },
@@ -72,10 +73,8 @@ test('posts one debit, one credit and one settlement record for a completed paym
   assert.ok(ran(/FROM ledger_entries .* FOR UPDATE/), 'payment row is locked');
   assert.ok(ran(/FROM wallets .* ORDER BY user_id FOR UPDATE/), 'wallets are locked in a stable order');
 
-  const debit = calls.find(c => /balance=balance-\$1/.test(c.sql));
-  const credit = calls.find(c => /balance=balance\+\$1/.test(c.sql));
-  assert.deepEqual(debit.params, ['12.34', SENDER]);
-  assert.deepEqual(credit.params, ['12.34', RECIPIENT]);
+  const update = calls.find(c => /UPDATE wallets .* FROM journal_postings/.test(c.sql));
+  assert.deepEqual(update.params, [[PAYMENT_ID]]);
   assert.equal(calls.filter(c => /INSERT INTO settlements/.test(c.sql)).length, 1);
   assert.ok(ran(/SET status='settled'/));
   assert.equal(released, 1);
@@ -86,8 +85,8 @@ test('reads amount and accounts from PostgreSQL, never from the stream message',
 
   await settle({ payment_id: PAYMENT_ID, amount: '999999.99', recipient_id: SENDER });
 
-  const credit = calls.find(c => /balance=balance\+\$1/.test(c.sql));
-  assert.deepEqual(credit.params, ['12.34', RECIPIENT]);
+  const receipt = calls.find(c => /INSERT INTO settlements/.test(c.sql));
+  assert.deepEqual(receipt.params, [PAYMENT_ID, SENDER, RECIPIENT, '12.34', 'USD', '0.1200']);
 });
 
 for (const status of ['pending', 'approved', 'processing', 'blocked', 'failed', 'settled']) {
@@ -131,7 +130,7 @@ test('retains the message when a wallet is missing', async () => {
 });
 
 test('rolls back the whole posting when the debit violates the balance check', async () => {
-  scriptClient({ entry: completedEntry(), fail: /balance=balance-/ });
+  scriptClient({ entry: completedEntry(), fail: /UPDATE wallets/ });
 
   assert.equal(await settle({ payment_id: PAYMENT_ID }), false);
   assert.ok(ran(/^ROLLBACK$/));

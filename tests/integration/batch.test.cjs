@@ -70,6 +70,9 @@ test('overlapping batches and single postings settle each payment once without d
   assert.equal(new Set(counted).size, counted.length);
   const { rows } = await run('SELECT count(*)::int AS n FROM settlements WHERE payment_id=ANY($1)', ids);
   assert.equal(rows[0].n, 60);
+  const pairs = await run(`SELECT payment_id FROM journal_postings WHERE payment_id=ANY($1)
+    GROUP BY payment_id HAVING count(DISTINCT entry_id)=1 AND count(*)=2 AND sum(amount)=0`, ids);
+  assert.equal(pairs.rowCount, ids.length);
   const total = await run('SELECT sum(balance) AS total FROM wallets WHERE user_id=ANY($1)', users);
   assert.equal(total.rows[0].total, '6000.00');
 });
@@ -78,8 +81,11 @@ test('one refused posting rolls back the batch, then the rest settle alone', asy
   const [a, b, poor] = [await user(50), await user(50), await user(1)];
   const good = await payment(a, b, 10), bad = await payment(poor, b, 5);
   assert.equal((await ledger.settleMany([good, bad])).size, 0);
+  assert.equal((await run('SELECT * FROM journal_entries WHERE payment_id=ANY($1)', [good, bad])).rowCount, 0);
+  assert.equal((await run('SELECT * FROM settlements WHERE payment_id=ANY($1)', [good, bad])).rowCount, 0);
   assert.equal(await balance(a), '50.00');
   assert.equal(await ledger.settle({ payment_id: good }), true);
   assert.equal(await ledger.settle({ payment_id: bad }), false);
+  assert.equal((await run('SELECT * FROM journal_entries WHERE payment_id=$1', bad)).rowCount, 0);
   assert.deepEqual([await balance(a), await balance(b), await balance(poor)], ['40.00', '60.00', '1.00']);
 });

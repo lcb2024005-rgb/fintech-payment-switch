@@ -14,7 +14,12 @@ BEGIN
     EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', current_schema(), name);
   END LOOP;
   EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO switch_gateway', current_schema());
-  EXECUTE format('GRANT USAGE ON ALL SEQUENCES IN SCHEMA %I TO switch_gateway', current_schema());
+  -- The journal uses owner-only identity sequences. Only activity uses bigserial.
+  GRANT USAGE ON SEQUENCE payment_activity_id_seq TO switch_gateway;
+  IF to_regclass(format('%I.journal_postings',current_schema())) IS NOT NULL THEN
+    REVOKE SELECT ON ledger_accounts, journal_entries, postings FROM switch_gateway;
+    GRANT SELECT ON journal_postings TO switch_ledger;
+  END IF;
 END $$;
 
 -- SELECT ... FOR UPDATE needs UPDATE on one column. Where a service only locks a

@@ -7,11 +7,13 @@
 ![PostgreSQL 15](https://img.shields.io/badge/PostgreSQL-15-4169E1?logo=postgresql&logoColor=white)
 ![Redis 7](https://img.shields.io/badge/Redis-7-DC382D?logo=redis&logoColor=white)
 
-An event-driven USD payment backend built so every payment settles **at most once**, even when requests, fraud checks, provider callbacks or queue messages arrive more than once or a service crashes mid-flight. The Node.js gateway reserves funds in PostgreSQL, the Python fraud engine scores the payment, a charge worker calls the simulator or Stripe test API, and a separate ledger service commits the debit and credit once.
+An event-driven USD payment backend built so every payment settles **at most once**, even when requests, fraud checks, provider callbacks or queue messages arrive more than once or a service crashes mid-flight. The Node.js gateway reserves funds in PostgreSQL, the Python fraud engine scores the payment, a charge worker calls the simulator or Stripe test API, and a separate ledger service posts a balanced debit and credit once in a [double-entry journal](docs/payment-integrity.md#double-entry-ledger).
 
 **[Try the hosted wallet](https://wallet-sandbox.up.railway.app/)** · [Browser-only demo](https://lcb2024005-rgb.github.io/fintech-payment-switch/) · [Detailed reference](docs/reference.md) · [Operations & recovery walkthrough](docs/recovery.md)
 
 *Open the hosted wallet, click **Open test wallet**, select **Sam Rivera**, and send $1.25 from the $100 test balance (simulated provider, fictional data only; [hosting limits](docs/hosted.md)).*
+
+![Wallet dashboard with sample balances, cash flow and transaction status](docs/wallet-preview.png)
 
 ## Architecture
 
