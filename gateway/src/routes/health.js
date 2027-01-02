@@ -72,11 +72,14 @@ const PAYMENT_STATES = [
 
 register.registerMetric(new client.Gauge({
   name: 'payment_entries_by_state',
-  help: 'Number of payment and refund ledger entries in each state',
+  help: 'Unfinished payments and refunds of any age, and finished ones created in the last five minutes',
   labelNames: ['status'],
   async collect() {
     const { rows } = await query(
-      "SELECT status, count(*)::int AS total FROM ledger_entries WHERE type IN ('payment','refund') GROUP BY status");
+      // Each scrape must stay cheap as history grows, so finished work is counted over a short window.
+      `SELECT status, count(*)::int AS total FROM ledger_entries
+       WHERE type IN ('payment','refund') AND (status IN ('pending','approved','processing','completed')
+         OR created_at >= NOW() - INTERVAL '5 minutes') GROUP BY status`);
     const counts = new Map(rows.map((row) => [row.status, Number(row.total)]));
     for (const state of PAYMENT_STATES) {
       this.set({ status: state }, counts.get(state) || 0);
@@ -86,7 +89,7 @@ register.registerMetric(new client.Gauge({
 
 register.registerMetric(new client.Gauge({
   name: 'payment_settlement_duration_seconds',
-  help: 'Payment creation to settlement duration quantiles over the last hour',
+  help: 'Payment creation to settlement duration quantiles over the last five minutes',
   labelNames: ['quantile'],
   async collect() {
     const { rows: [row] } = await query(
@@ -97,7 +100,7 @@ register.registerMetric(new client.Gauge({
          count(*)::int AS total
        FROM settlements s
        JOIN ledger_entries l ON l.payment_id = s.payment_id
-       WHERE s.settled_at >= NOW() - INTERVAL '1 hour'`);
+       WHERE s.settled_at >= NOW() - INTERVAL '5 minutes'`);
     this.reset();
     if (Number(row?.total) > 0) {
       this.set({ quantile: '0.5' }, Number(row.p50));
