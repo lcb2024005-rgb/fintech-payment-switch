@@ -27,7 +27,8 @@ def database():
         conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
         try:
             conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
-            for name in ("init.sql", "migrations/003_operations.sql", "migrations/004_recovery.sql"):
+            for name in ("init.sql", "migrations/003_operations.sql", "migrations/004_recovery.sql",
+                         "migrations/005_chargebacks.sql"):
                 conn.execute((SCRIPTS / name).read_text(encoding="utf-8"))
             with patch.object(settings, "database_url", make_conninfo(url, options=f"-csearch_path={schema}")):
                 yield conn
@@ -147,8 +148,8 @@ def test_waiting_approval_sees_commit_that_releases_sender_lock(wallet):
         await db.init_pool()
         try:
             with conn.transaction():
-                conn.execute("""SELECT 1 FROM wallets WHERE user_id=(
-                    SELECT sender_id FROM ledger_entries WHERE payment_id=%s) FOR UPDATE""", (candidate,))
+                conn.execute("""SELECT pg_advisory_xact_lock(hashtextextended(sender_id::text, 0))
+                    FROM ledger_entries WHERE payment_id=%s""", (candidate,))
                 waiter = asyncio.create_task(db.update_transaction_status(candidate, "approved", 0.1))
                 for _ in range(250):
                     if conn.execute("""SELECT 1 FROM pg_locks WHERE NOT granted
@@ -158,7 +159,7 @@ def test_waiting_approval_sees_commit_that_releases_sender_lock(wallet):
                 else:
                     waiter.cancel()
                     await asyncio.gather(waiter, return_exceptions=True)
-                    pytest.fail("Decision never waited on the sender wallet")
+                    pytest.fail("Decision never waited for the sender")
                 conn.execute("UPDATE ledger_entries SET status='approved', fraud_score=0.1 WHERE payment_id=%s",
                              (earlier,))
             assert await asyncio.wait_for(waiter, 5) == "blocked"
@@ -188,3 +189,74 @@ def test_refused_charge_job_rolls_back_the_decision_and_history(wallet):
     assert decide(candidate, candidate).count("approved") == 1
     assert conn.execute("SELECT count(*) FROM outbox_events WHERE event_type='charge' AND payload->>'paymentId'=%s",
                         (candidate,)).fetchone() == (1,)
+
+
+def decide_batches(*batches):
+    async def run():
+        await db.init_pool()
+        try:
+            return await asyncio.wait_for(asyncio.gather(*(
+                db.decide([(pid, "approved", 0.1, None) for pid in batch]) for batch in batches)), 20)
+        finally:
+            await db.close_pool()
+
+    with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+        return runner.run(run())
+
+
+def test_batch_counts_its_own_earlier_approvals_and_ignores_a_repeat(wallet):
+    conn, payment = wallet
+    first, second, third = (payment(f"{i} minutes", 4000) for i in range(3))
+    assert decide_batches([first, second, third, first]) == [["approved", "approved", "blocked", None]]
+    jobs = conn.execute("""SELECT payload->>'paymentId' FROM outbox_events
+        WHERE event_type='charge' AND payload->>'paymentId'=ANY(%s)""", ([first, second, third],)).fetchall()
+    assert sorted(row[0] for row in jobs) == sorted([first, second])
+
+
+def test_overlapping_batches_in_opposite_orders_decide_each_payment_once(wallet):
+    conn, payment = wallet
+    ids = [payment(f"{i} seconds", 1) for i in range(40)]
+    results = decide_batches(ids, ids[::-1], ids[20:] + ids[:20])
+    decided = [status for batch in results for status in batch if status]
+    assert decided == ["approved"] * 40
+    assert conn.execute("SELECT count(*) FROM outbox_events WHERE event_type='charge' AND payload->>'paymentId'=ANY(%s)",
+                        (ids,)).fetchone() == (40,)
+
+
+def test_one_refused_payment_rolls_back_the_whole_batch(wallet):
+    conn, payment = wallet
+    good, bad = payment("0 seconds", 1), payment("1 second", 1)
+    conn.execute(sql.SQL("""ALTER TABLE outbox_events ADD CONSTRAINT reject_charge
+        CHECK (event_type <> 'charge' OR payload->>'paymentId' <> {})""").format(sql.Literal(bad)))
+    try:
+        with pytest.raises(psycopg.errors.CheckViolation) as refused:
+            decide_batches([good, bad])
+        assert not db.unavailable(refused.value)
+        assert conn.execute("SELECT DISTINCT status FROM ledger_entries WHERE payment_id=ANY(%s)",
+                            ([good, bad],)).fetchall() == [("pending",)]
+    finally:
+        conn.execute("ALTER TABLE outbox_events DROP CONSTRAINT reject_charge")
+
+
+def test_decision_reads_only_this_senders_payments(wallet):
+    """Other senders must not add to the cost, even before the first ANALYZE."""
+    conn, payment = wallet
+    others = [uuid4() for _ in range(20)]
+    for user in others:
+        conn.execute("INSERT INTO users(id,email,password_hash) VALUES(%s,%s,'unused')",
+                     (user, f"{user}@example.test"))
+    conn.execute("""INSERT INTO ledger_entries(payment_id,sender_id,recipient_id,amount,type,metadata,created_at)
+        SELECT gen_random_uuid(),s,%s,1,'payment','{"flow":"v2"}', timestamptz '2026-04-01 12:00:00+00'
+        FROM unnest(%s::uuid[]) s, generate_series(1,100)""", (others[0], others[1:]))
+    conn.execute("""UPDATE ledger_entries SET status='approved', fraud_score=0.1
+                    WHERE sender_id=ANY(%s) AND random()<.5""", (others,))
+
+    def scanned(node):
+        rows = node["Actual Rows"] + node.get("Rows Removed by Filter", 0) + node.get("Rows Removed by Join Filter", 0)
+        return max([rows, *(scanned(child) for child in node.get("Plans", []))])
+
+    with conn.transaction(force_rollback=True):
+        plan = conn.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + db.DECIDE_SQL, {
+            "id": payment("0 seconds", 10), "status": "approved", "score": 0.1, "limit": 10000, "parent": None,
+        }, prepare=False).fetchone()[0][0]["Plan"]
+    assert scanned(plan) < 10

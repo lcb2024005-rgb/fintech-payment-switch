@@ -34,6 +34,9 @@ class Settings(BaseSettings):
     # Redis Streams
     fraud_stream_name: str = "fraud:transactions"
     fraud_consumer_group: str = "fraud-detection-group"
+    # Payments that share one database transaction. 1 commits each payment alone.
+    fraud_batch_size: int = Field(default=50, ge=1, le=200)
+    # Overlap for payments handled alone, such as after a batch rolls back.
     fraud_concurrency: int = Field(default=1, ge=1, le=6)
     ledger_stream_name: str = "ledger:settlements"
     dlq_stream_name: str = "fraud:dlq"

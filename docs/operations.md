@@ -2,7 +2,7 @@
 
 ## Start or upgrade
 
-A fresh Compose volume runs the base schema, migration 003 for operations and migration 004 for recovery. For an existing v2 database, take a restorable backup, stop all writers and apply both migrations in that order. Earlier versions require [the integrity migration](payment-integrity.md#upgrading-an-existing-database) first. Test the upgrade against a copy. The migration can be run again. It adds the operator flag, case and activity tables, refund references and indexes.
+A fresh Compose volume runs the base schema, migration 003 for operations, migration 004 for recovery and migration 005 for chargebacks. For an existing v2 database, take a restorable backup, stop all writers and apply all three migrations in that order. Earlier versions require [the integrity migration](payment-integrity.md#upgrading-an-existing-database) first. Test the upgrade against a copy. The migration can be run again. It adds the operator flag, case and activity tables, refund references and indexes.
 
 With the default local Compose settings and PostgreSQL running, use these PowerShell commands from the repository root. Clear any host-only `DATABASE_URL` override before Compose commands.
 
@@ -12,6 +12,8 @@ Get-Content -Raw scripts/migrations/003_operations.sql | docker compose exec -T 
 if ($LASTEXITCODE -ne 0) { throw 'Migration 003 failed' }
 Get-Content -Raw scripts/migrations/004_recovery.sql | docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U gateway_user -d payments_db
 if ($LASTEXITCODE -ne 0) { throw 'Migration 004 failed' }
+Get-Content -Raw scripts/migrations/005_chargebacks.sql | docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U gateway_user -d payments_db
+if ($LASTEXITCODE -ne 0) { throw 'Migration 005 failed' }
 docker compose up --build -d
 ```
 
@@ -36,7 +38,7 @@ Reopen **Overview** to update navigation. The gateway reads the role on every au
 - An operator records a reason to approve or reject. Approval reserves the remaining amount in the recipient's wallet. Insufficient available funds leave the case open. Rejection leaves the balance unchanged. The activity log retains decisions, actor IDs and linked return IDs.
 - The dispatcher submits a refund against the original provider intent. A stable key protects retries. Responses must match the amount, currency, intent and refund metadata. A pending provider ID is polled. A confirmed failure releases the hold and reopens an approved dispute. An unclear outcome retains the hold. Stripe jobs older than 23 hours without a provider reference are quarantined for investigation. Jobs with a reference keep polling, because reading a result cannot repeat it.
 - Provider success queues the ledger. The ledger independently checks the original settlement, reversed identities and cumulative cap. Its transaction posts one debit, one credit and one new settlement. The original payment remains settled. Review the separate refund receipt to check posting.
-- Cases here cover wallet disputes only. They do not manage bank chargebacks. Stripe support uses the [test refund API](https://docs.stripe.com/api/refunds/create). Test doubles cover CI. No live credentials are supported.
+- These cases are wallet disputes between two users. A card issuer's claim is a [chargeback](#chargebacks) and follows a separate path. Stripe support uses the [test refund API](https://docs.stripe.com/api/refunds/create). Test doubles cover CI. No live credentials are supported.
 
 ## API
 
@@ -51,6 +53,9 @@ Use the gateway prefix `/api/v1` and a bearer token. Each write needs a fresh `I
 | POST `/admin/payments/:id/review` | Acknowledge a blocked or failed entry once. This cannot replay payments, release reservations or change a fraud decision. |
 | POST `/admin/payments/:id/decision` | Set `decision` to `approved` or `rejected`. Approval includes a refund ID. |
 | GET `/admin/cases` fields | `blockReason` is `fraud_score` or `hourly_limit` for payments blocked by this version. Earlier blocks omit it. |
+| GET `/admin/chargebacks` | Open chargebacks first, with the hold, evidence deadline and any funding problem. Up to 100. |
+| GET `/admin/provider-exceptions` | Unresolved [differences from provider records](#compare-with-the-provider). Up to 100. |
+| POST `/admin/provider-exceptions/:id/resolve` | Send `note` instead of `reason`. Closes one difference once. A party to the payment cannot resolve it. Never moves money. |
 | GET `/admin/reconciliation` | Run the same read-only checks as the CLI, including [missing dispatch jobs](recovery.md#postgresql-restore-drill). Returns a count and up to 100 findings. |
 
 ## Alerts and response
@@ -65,7 +70,57 @@ The Operations tab refreshes every 15 seconds while visible. [Prometheus alerts]
 | Dispatch over 60 seconds late for two minutes | Check the [dispatch lane](#dispatch-lag) in the alert and inspect the affected worker. |
 | Redis stream entry over 30 seconds old for one minute | Check the [consumer backlog](#consumer-backlog) even when the worker heartbeat is current. |
 | Quarantined jobs or dead letters | Inspect durable evidence and resolve the cause before any replay. Recording a review leaves the alert active. |
+| Chargeback amount not held for five minutes | The recipient has spent the money, or earlier refunds used up the payment. See [chargebacks](#chargebacks). |
+| Provider records differ for five minutes | Investigate each [provider exception](#compare-with-the-provider) and record the resolution. |
 | Redis or a scrape target unavailable | Restore connectivity and confirm the heartbeat and collection timestamps recover. |
+
+## Chargebacks
+
+A card issuer can take money back weeks after both wallets were posted. Subscribe the Stripe webhook to `charge.dispute.created`, `charge.dispute.updated`, `charge.dispute.closed`, `refund.updated` and `refund.failed`.
+
+1. A signed notice opens one case for the original payment. Repeated notices only bring the next check forward.
+2. The charge worker reads the dispute from Stripe and holds its amount in the recipient's wallet. The hold is a refund entry, so the refund cap and available balance apply to it.
+3. The worker reads the case every hour, or sooner after a notice. If the issuer finds for the payer, the ledger posts the return once. If the recipient wins, the hold is released.
+
+The notice never decides the outcome. If the recipient has already spent the money, the case stays open with `insufficient_funds`, an alert fires and the worker retries every five minutes. `exceeds_remaining` means earlier refunds leave too little of the payment to cover the claim. The project does not submit evidence, charge dispute fees or advance platform funds. Inquiries that have not moved money are ignored.
+
+## Compare with the provider
+
+The ledger can balance perfectly and still disagree with Stripe. Run this check daily with the gateway's environment:
+
+```powershell
+node scripts/reconcile_provider.js 48
+```
+
+It reads charges, refunds and disputes created in the last 48 hours and looks up every transfer posted here in that period. It opens any chargeback whose webhook was lost. It exits `0` when everything matches, `1` when it finds a difference and `2` when it cannot finish.
+
+| Finding | Meaning |
+| --- | --- |
+| `charged_but_not_paid` | Stripe took the money, but the payment failed, was blocked or was canceled here. |
+| `duplicate_charge` | A second successful charge or refund exists for one entry. |
+| `missing_at_provider` | This ledger posted a transfer that Stripe does not report as successful. |
+| `refund_failed_after_posting` | The bank returned a refund after both wallets were posted. |
+| `amount_mismatch`, `not_recorded`, `unknown_payment` | The amounts differ, a result is over an hour late, or the payment ID does not exist here. |
+
+Each difference is saved once and raises an alert until an operator records a resolution. The check never changes a balance. Tests replace the Stripe client. Chargebacks and this check have not been run against Stripe's API yet.
+
+## Separate database logins
+
+By default all services share one database user. [Migration 006](../scripts/migrations/006_service_roles.sql) gives each service only the writes it makes:
+
+| Service | Cannot |
+| --- | --- |
+| Gateway and charge worker | Insert a settlement, mark a payment settled without one, change an amount, or grant operator or reviewer access |
+| Fraud engine | Read or change a wallet, or read accounts, password hashes and sessions |
+| Ledger | Change a fraud score or amount, or read accounts, password hashes and sessions |
+
+For a new Compose volume, set `GATEWAY_DB_PASSWORD`, `FRAUD_DB_PASSWORD` and `LEDGER_DB_PASSWORD` in `.env` to different URL-safe values:
+
+```powershell
+docker compose -f docker-compose.yml -f compose.roles.yml up --build -d
+```
+
+On an existing database, apply migration 006 as the owner, create three logins as [service-logins.sql](../infra/postgres/service-logins.sql) does, and then start the services with the override. Run migrations, the seed and the reconcilers as the owner. The gateway can still add simulated top-ups, so this does not protect against a compromised gateway funding a wallet. The Kubernetes and Railway examples still use one application user.
 
 ## Dispatch lag
 
@@ -129,7 +184,9 @@ The fraud worker exposes `ai_fraud_stage_seconds` on its internal Prometheus end
 | `queue` | Redis publication to the start of handling that message | Check stream backlog, claimed deliveries, consumer health and messages ahead in a batch. |
 | `lookup` | Reading the canonical pending transaction | Check connection pool waits and database latency. |
 | `scoring` | Evaluating the rules or model | Check CPU contention and model latency. |
-| `commit` | Persisting the decision and any charge job | Check sender wallet locks, the rolling hourly limit query and synchronous replication. |
+| `commit` | Persisting the decision and any charge job | Check waits for the sender's advisory lock, the rolling hourly limit query and synchronous replication. |
+
+Payments decided together share one lookup and one commit. Each of them reports the full shared time, so do not add these values across payments.
 
 For a rolling p95 by stage across workers, use the following PromQL expression. Histogram quantiles are estimates. Compare the distributions separately.
 

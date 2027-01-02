@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const Redis = require('ioredis');
 const settlement = require('../src/settlement');
-const { handleDelivery } = require('../src/delivery');
+const { handleBatch, handleDelivery } = require('../src/delivery');
 
 const options = { skip: !process.env.TEST_REDIS_URL && 'requires disposable Redis 7', timeout: 10000 };
 
@@ -102,4 +102,20 @@ test('a failed database posting stays pending and never enters the malformed que
   assert.equal(await owner(), worker.consumerName);
   assert.equal(await redis.xlen(name), 1);
   assert.equal(await redis.xlen(dlq), 0);
+});
+
+test('a batch acknowledges posted payments and sends the rest through the single path', options, async t => {
+  const first = randomUUID(), second = randomUUID(), refund = randomUUID();
+  const { redis, name, dlq, worker, delivery } = await pending(t, first);
+  for (const id of [second, refund, 'malformed', second]) await redis.xadd(name, '*', 'payment_id', id);
+  const [[, rest]] = await redis.xreadgroup('GROUP', worker.consumerGroup, worker.consumerName, 'STREAMS', name, '>');
+  const many = t.mock.method(settlement, 'settleMany', async () => new Set([first, second]));
+  const one = t.mock.method(settlement, 'settle', async () => false);
+  await handleBatch(redis, worker, [delivery, ...rest]);
+  assert.deepEqual(many.mock.calls[0].arguments, [[first, second, refund]]);
+  assert.deepEqual(one.mock.calls.map(call => call.arguments[0].payment_id), [refund]);
+  // Only the unfinished refund stays pending. The malformed entry is a dead letter.
+  const left = await redis.xrange(name, '-', '+');
+  assert.deepEqual(left.map(([, fields]) => fields), [['payment_id', refund]]);
+  assert.equal(await redis.xlen(dlq), 1);
 });

@@ -62,6 +62,20 @@ groups:
           severity: critical
         annotations:
           summary: Inspect quarantined jobs and dead-letter streams
+      - alert: PaymentChargebackUnfunded
+        expr: max without (instance) (payment_unfunded_chargebacks) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: A chargeback is open and its amount could not be held
+      - alert: PaymentProviderMismatch
+        expr: max without (instance) (payment_provider_exceptions) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: Provider records differ from the ledger
       - alert: PaymentMonitoringUnavailable
         expr: up{job=~"gateway|ai-engine"} == 0 or payment_redis_up == 0
         for: 1m

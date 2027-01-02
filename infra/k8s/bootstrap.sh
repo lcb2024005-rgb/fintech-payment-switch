@@ -8,7 +8,8 @@ k() { kubectl -n "$SWITCH_NAMESPACE" "$@"; }
 node -e 'for (const name of ["jwt","cache"]) console.log(name+"="+require("node:crypto").randomBytes(48).toString("hex"))' |
   k create secret generic switch-runtime --from-env-file=/dev/stdin
 k create configmap bootstrap-sql --from-file=scripts/init.sql \
-  --from-file=scripts/migrations/003_operations.sql --from-file=scripts/migrations/004_recovery.sql
+  --from-file=scripts/migrations/003_operations.sql --from-file=scripts/migrations/004_recovery.sql \
+  --from-file=scripts/migrations/005_chargebacks.sql
 k apply -f infra/k8s/database.yaml
 k wait cluster.postgresql.cnpg.io/switch-db --for=condition=Ready --timeout=480s
 k apply -f infra/k8s/migrate.yaml

@@ -13,7 +13,7 @@ spec:
       containers:
         - name: schema
           image: postgres:17-alpine
-          command: [psql, -X, -v, ON_ERROR_STOP=1, -f, /sql/init.sql, -f, /sql/003_operations.sql, -f, /sql/004_recovery.sql]
+          command: [psql, -X, -v, ON_ERROR_STOP=1, -f, /sql/init.sql, -f, /sql/003_operations.sql, -f, /sql/004_recovery.sql, -f, /sql/005_chargebacks.sql]
           env:
             - name: PGHOST
               value: switch-db-rw

@@ -34,7 +34,10 @@ async function deliver(row) {
   let status = 'processed';
   let delay = 0;
   try {
-    if (row.event_type === 'charge' || row.event_type === 'refund') {
+    if (row.payload.chargebackId) {
+      const wait = await require('./chargebacks').processChargeback(row.payload.chargebackId);
+      if (wait) [status, delay] = ['pending', wait];
+    } else if (row.event_type === 'charge' || row.event_type === 'refund') {
       const run = row.event_type === 'charge' ? require('./charge').charge : require('./refund').processRefund;
       if (await run(paymentId, row.expired) === 'quarantine') return quarantine(row);
     } else {

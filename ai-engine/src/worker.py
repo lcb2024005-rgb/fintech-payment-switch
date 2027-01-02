@@ -9,6 +9,7 @@ import asyncio
 import logging
 import os
 import socket
+from contextlib import ExitStack
 from time import perf_counter, time_ns
 from typing import Optional
 from uuid import UUID
@@ -18,10 +19,10 @@ import redis.asyncio as aioredis
 from .config import settings
 from .delivery_metrics import observe_decision
 from .services.db import close_pool as close_db_pool
+from .services.db import decide, pending_payment, pending_payments, unavailable, update_transaction_status
 from .services.db import init_pool as init_db_pool
-from .services.db import pending_payment, update_transaction_status
 from .services.scorer import score_transaction
-from .tracing import decision_span, mark_failure
+from .tracing import current_parent, decision_span, mark_failure
 
 logger = logging.getLogger(__name__)
 
@@ -120,14 +121,15 @@ class FraudStreamWorker:
         while self._running:
             try:
                 claimed = await self.redis.xautoclaim(
-                    self.stream_name, self.group_name, self.consumer_name, 60000, cursor, count=10)
+                    self.stream_name, self.group_name, self.consumer_name, 60000, cursor,
+                    count=settings.fraud_batch_size)
                 cursor = claimed[0]
-                await self._process_batch(claimed[1])
+                await self._process_deliveries(claimed[1])
                 messages = await self.redis.xreadgroup(
                     groupname=self.group_name,
                     consumername=self.consumer_name,
                     streams={self.stream_name: ">"},
-                    count=10,
+                    count=settings.fraud_batch_size,
                     block=5000,
                 )
 
@@ -136,7 +138,7 @@ class FraudStreamWorker:
                     continue
 
                 for _, stream_messages in messages:
-                    await self._process_batch(stream_messages)
+                    await self._process_deliveries(stream_messages)
 
             except aioredis.ResponseError as e:
                 if "NOGROUP" in str(e):
@@ -156,6 +158,100 @@ class FraudStreamWorker:
             except Exception as e:
                 logger.error("Worker error: %s", str(e), exc_info=True)
                 await asyncio.sleep(1)
+
+    async def _process_deliveries(self, messages):
+        """Decide payments together. Anything unusual gets its own transaction and retry count."""
+        size = settings.fraud_batch_size
+        for start in range(0, len(messages), size):
+            batch = messages[start:start + size]
+            if len(batch) > 1:
+                batch = await self._decide_together(batch)
+            await self._process_batch(batch)
+
+    async def _decide_together(self, messages):
+        """Commit one batch. Return the deliveries that still need individual handling."""
+        alone, deliveries = [], []
+        for message_id, fields in messages:
+            try:
+                deliveries.append((message_id, fields, str(UUID(fields["payment_id"]))))
+            except Exception:
+                alone.append((message_id, fields))
+        if not deliveries:
+            return alone
+        finished = []
+        try:
+            with ExitStack() as spans:
+                parents = {}
+                for message_id, fields, _ in deliveries:
+                    spans.enter_context(decision_span(fields.get("traceparent")))
+                    parents[message_id] = current_parent()
+                started_ms, started = time_ns() // 1_000_000, perf_counter()
+                payments = await pending_payments([item[2] for item in deliveries])
+                lookup = perf_counter() - started
+                scored = []
+                for message_id, fields, payment_id in deliveries:
+                    payment = payments.get(payment_id)
+                    if payment is None:
+                        # Already decided. There is nothing left except the acknowledgement.
+                        finished.append(message_id)
+                        continue
+                    before = perf_counter()
+                    try:
+                        result = await score_transaction(payment)
+                    except Exception:
+                        alone.append((message_id, fields))
+                        continue
+                    scored.append((message_id, payment_id, payment, result, perf_counter() - before))
+                decisions = []
+                if scored:
+                    before = perf_counter()
+                    decisions = await decide([
+                        (payment_id, "blocked" if result.is_fraudulent else "approved", result.score, parents[message_id])
+                        for message_id, payment_id, _, result, _ in scored])
+                    commit = perf_counter() - before
+        except Exception as error:
+            if unavailable(error):
+                # Nothing was acknowledged. Every delivery stays pending and is reclaimed.
+                raise ConnectionError("Database unavailable during a fraud batch") from None
+            # One refused payment rolls back the batch. Isolate it without delaying the rest.
+            logger.warning("Fraud batch of %d rolled back, deciding individually", len(messages))
+            return messages
+
+        for (message_id, _, payment, result, scoring), decision in zip(scored, decisions, strict=True):
+            finished.append(message_id)
+            if decision:
+                self._observe(message_id, payment, started_ms, lookup, scoring, commit)
+            await self._block_ip(message_id, payment, result, decision)
+        await self._acknowledge(finished)
+        return alone
+
+    async def _acknowledge(self, message_ids):
+        pipeline = self.redis.pipeline(transaction=False)
+        for message_id in message_ids:
+            pipeline.eval(FINALIZE_DELIVERY, 3, *self._delivery_keys(message_id),
+                          self.group_name, self.consumer_name, message_id, "", "", settings.max_retries)
+        # Redis-py would put the script and its arguments in the error text.
+        for result in await pipeline.execute(raise_on_error=False):
+            if isinstance(result, Exception):
+                raise result
+
+    def _delivery_keys(self, message_id):
+        return self.stream_name, settings.dlq_stream_name, f"retry:{self.stream_name}:{message_id}"
+
+    def _observe(self, message_id, payment, started_ms, lookup, scoring, commit):
+        try:
+            observe_decision(message_id, payment.timestamp, started_ms, lookup, scoring, commit)
+        except Exception:
+            logger.warning("Could not record fraud decision timing")
+
+    async def _block_ip(self, message_id, payment, result, decision):
+        # Reaching a spending limit is not evidence against the address.
+        if not (settings.auto_block_ip and decision == "blocked" and result.is_fraudulent and payment.ip != "unknown"):
+            return
+        try:
+            await self.redis.set(f"block:ip:{payment.ip}", "1", ex=settings.block_ttl)
+        except aioredis.RedisError:
+            logger.warning("Optional IP block failed for message %s", message_id)
 
     async def _process_batch(self, messages):
         """Overlap independent database waits. Sender limits still serialize on the wallet row."""
@@ -179,7 +275,7 @@ class FraudStreamWorker:
 
     async def _handle_delivery(self, message_id: str, fields: dict):
         payment_id = ""
-        block_ip = None
+        decided = None
         stage = "invalid_payment_id"
         try:
             payment_id = str(UUID(fields["payment_id"]))
@@ -197,14 +293,9 @@ class FraudStreamWorker:
                 decision = await update_transaction_status(payment_id, status, result.score)
                 if decision in ("approved", "blocked"):
                     # A competing delivery returns None. Only time the committed transition.
-                    try:
-                        observe_decision(message_id, transaction.timestamp, started_ms,
-                                         loaded - started, scored - loaded, perf_counter() - scored)
-                    except Exception:
-                        logger.warning("Could not record fraud decision timing")
-                # Reaching a spending limit is not evidence against the address.
-                if settings.auto_block_ip and decision == "blocked" and result.is_fraudulent and transaction.ip != "unknown":
-                    block_ip = transaction.ip
+                    self._observe(message_id, transaction, started_ms,
+                                  loaded - started, scored - loaded, perf_counter() - scored)
+                decided = (transaction, result, decision)
         except Exception:
             # Exception text can contain payment data or database connection details.
             mark_failure()
@@ -212,16 +303,13 @@ class FraudStreamWorker:
         else:
             failure = ""
 
-        if block_ip:
-            try:
-                await self.redis.set(f"block:ip:{block_ip}", "1", ex=settings.block_ttl)
-            except aioredis.RedisError:
-                logger.warning("Optional IP block failed for message %s", message_id)
+        if decided:
+            await self._block_ip(message_id, *decided)
 
         # Losing the reply here must never count as a new fraud processing failure.
         count = await self.redis.eval(
             FINALIZE_DELIVERY, 3,
-            self.stream_name, settings.dlq_stream_name, f"retry:{self.stream_name}:{message_id}",
+            *self._delivery_keys(message_id),
             self.group_name, self.consumer_name, message_id, failure, payment_id, settings.max_retries,
         )
         if count == -1:

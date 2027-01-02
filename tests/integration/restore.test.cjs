@@ -70,7 +70,7 @@ test('a PostgreSQL archive preserves replay keys and resumes a confirmed refund 
     try {
       await pool.query('CREATE SCHEMA '+schema);
       owned.add(schema);
-      for (const file of ['init.sql','migrations/003_operations.sql','migrations/004_recovery.sql']) {
+      for (const file of ['init.sql','migrations/003_operations.sql','migrations/004_recovery.sql', 'migrations/005_chargebacks.sql']) {
         await pool.query(readFileSync(path.join(__dirname,'../../scripts',file),'utf8'));
       }
       for (const id of [payer,merchant]) {

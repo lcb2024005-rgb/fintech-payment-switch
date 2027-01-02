@@ -89,7 +89,7 @@ async function check(name, work) {
 
 async function main() {
   await run('CREATE SCHEMA ' + schema);
-  for (const file of ['init.sql', 'migrations/003_operations.sql', 'migrations/004_recovery.sql']) {
+  for (const file of ['init.sql', 'migrations/003_operations.sql', 'migrations/004_recovery.sql', 'migrations/005_chargebacks.sql']) {
     await pool.query(fs.readFileSync(path.join(root, 'scripts', file), 'utf8'));
   }
   const alice = await person('100.00');

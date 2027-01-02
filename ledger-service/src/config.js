@@ -32,7 +32,7 @@ const config = {
     consumerGroup: process.env.LEDGER_CONSUMER_GROUP || 'settlement-group',
     // Replicas can share a hostname, and process IDs can be reused on restart.
     consumerName: `${hostname()}-${randomUUID()}`,
-    batchSize: parseInt(process.env.LEDGER_BATCH_SIZE, 10) || 10,
+    batchSize: parseInt(process.env.LEDGER_BATCH_SIZE, 10) || 50,
     blockMs: parseInt(process.env.LEDGER_BLOCK_MS, 10) || 5000,
   },
 };

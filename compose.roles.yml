@@ -1,0 +1,25 @@
+# Give each service its own database login. Use with an empty database volume:
+#   docker compose -f docker-compose.yml -f compose.roles.yml up --build -d
+# Set three different URL-safe passwords in .env first. See docs/operations.md.
+services:
+  postgres:
+    environment:
+      GATEWAY_DB_PASSWORD: ${GATEWAY_DB_PASSWORD:?Set GATEWAY_DB_PASSWORD}
+      FRAUD_DB_PASSWORD: ${FRAUD_DB_PASSWORD:?Set FRAUD_DB_PASSWORD}
+      LEDGER_DB_PASSWORD: ${LEDGER_DB_PASSWORD:?Set LEDGER_DB_PASSWORD}
+    volumes:
+      - ./scripts/migrations/006_service_roles.sql:/docker-entrypoint-initdb.d/06-service-roles.sql:ro
+      - ./infra/postgres/service-logins.sql:/docker-entrypoint-initdb.d/07-service-logins.sql:ro
+  gateway:
+    environment: &gateway-login
+      DATABASE_URL: postgresql://gateway_login:${GATEWAY_DB_PASSWORD}@postgres:5432/${POSTGRES_DB:-payments_db}
+  stream-publisher:
+    environment: *gateway-login
+  charge-worker:
+    environment: *gateway-login
+  ai-engine:
+    environment:
+      DATABASE_URL: postgresql://fraud_login:${FRAUD_DB_PASSWORD}@postgres:5432/${POSTGRES_DB:-payments_db}
+  ledger-service:
+    environment:
+      DATABASE_URL: postgresql://ledger_login:${LEDGER_DB_PASSWORD}@postgres:5432/${POSTGRES_DB:-payments_db}

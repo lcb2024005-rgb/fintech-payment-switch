@@ -255,7 +255,7 @@ In [three 8,192-payment Kubernetes runs](docs/verification/cluster.md), all paym
 
 The current drill also [retries one payment during primary replacement](docs/cluster.md#client-retries-during-primary-replacement). It checks the entire original response and reports the longest gap between successful replies separately from the time Kubernetes takes to report a new primary.
 
-An [experiment with three concurrent deliveries per fraud worker](docs/verification/cluster.md#where-the-time-went) reached a settlement p95 of 45.8 seconds. It did not demonstrate a speedup. Concurrency above one remains opt-in.
+An [experiment with three concurrent deliveries per fraud worker](docs/verification/cluster.md#where-the-time-went) reached a settlement p95 of 45.8 seconds. It did not demonstrate a speedup. Concurrency above one remains opt-in. The cause was later found in the [decision query and wallet locks](docs/verification/cluster.md#why-the-fraud-queue-fell-behind). At 200 payments per second on one laptop, the fix reduced settlement p95 from 3.1–8.5 s to 0.9–1.1 s. The Kubernetes drill has not been repeated yet.
 
 ### Earlier local measurements
 
@@ -280,17 +280,17 @@ ai-engine/        FastAPI fraud engine and Redis Streams worker (XGBoost + Isola
 ledger-service/   Settlement consumer: the only code that moves money between wallets
 scripts/          Schema (init.sql), migrations, seed and read-only reconciler
 tests/            Cross-service integration, pipeline and k6 load tests
-infra/            Prometheus config and an optional Nginx example
+infra/            Kubernetes, Railway and Prometheus config, database logins and an optional Nginx example
 docs/             Payment integrity review and upgrade notes
 ```
 
 ## Upgrading an existing database
 
-Stop all writers and apply [003_operations.sql](scripts/migrations/003_operations.sql) followed by [004_recovery.sql](scripts/migrations/004_recovery.sql) to an existing v2 database. Fresh Compose volumes run these automatically. Read the [upgrade steps](docs/recovery.md#upgrade) before switching versions. For older installations, read the [migration and incident notes](docs/payment-integrity.md#upgrading-an-existing-database) and [operations guide](docs/operations.md).
+Stop all writers and apply [003_operations.sql](scripts/migrations/003_operations.sql) [004_recovery.sql](scripts/migrations/004_recovery.sql) and [005_chargebacks.sql](scripts/migrations/005_chargebacks.sql), in that order, to an existing v2 database. Fresh Compose volumes run these automatically. Read the [upgrade steps](docs/recovery.md#upgrade) before switching versions. For older installations, read the [migration and incident notes](docs/payment-integrity.md#upgrading-an-existing-database) and [operations guide](docs/operations.md).
 
 ## Limitations
 
-This sandbox uses test funds. Disputes are internal wallet cases. Issuer chargebacks, partial captures, multiple currencies, per-service database roles and external paging integrations are outside its scope. The [verification report](#verification) covers earlier throughput and recovery tests. The [integrity review](docs/payment-integrity.md#operating-limits-and-next-priorities) lists the next priorities.
+This sandbox uses test funds. Disputes are internal wallet cases. [Issuer chargebacks](docs/operations.md#chargebacks) hold and return funds, but the project does not submit evidence or cover a recipient who has spent the money. Partial captures, multiple currencies and external paging integrations are outside its scope. [Per-service database logins](docs/operations.md#separate-database-logins) are optional in Compose and absent from the Kubernetes and Railway examples. Handling real money would also need licensing, a PCI assessment, identity checks, an independent security review and fraud models trained on real data. The [verification report](#verification) covers earlier throughput and recovery tests. The [integrity review](docs/payment-integrity.md#operating-limits-and-next-priorities) lists the next priorities.
 
 ## License
 

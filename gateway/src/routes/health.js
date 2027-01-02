@@ -36,6 +36,8 @@ const overdue = gauge('payment_outbox_oldest_due_seconds', 'Seconds since the ea
 const laneOverdue = gauge('payment_outbox_lane_oldest_due_seconds', 'Seconds since the oldest due job in each dispatch lane', ['lane']);
 const stalled = gauge('payment_stalled_total_current', 'Open payments or refunds older than fifteen minutes');
 const failed = gauge('payment_quarantined_jobs', 'Quarantined outbox jobs');
+const unfunded = gauge('payment_unfunded_chargebacks', 'Open chargebacks whose amount could not be held');
+const exceptions = gauge('payment_provider_exceptions', 'Unresolved differences from provider records');
 const dead = gauge('payment_dead_letters', 'Messages in dead-letter streams');
 const workers = gauge('payment_worker_up', 'Consumer heartbeat present in the last 45 seconds', ['worker']);
 const entries = gauge('payment_stream_entries', 'Unread and in-flight stream entries', ['worker']);
@@ -59,7 +61,7 @@ register.registerMetric(new client.Gauge({
     const { rows: [row] } = await query(
       `SELECT COALESCE(EXTRACT(epoch FROM NOW()-MIN(created_at)),0) AS age
        FROM ledger_entries WHERE type IN ('payment','refund') AND metadata->>'flow'='v2'
-         AND status IN ('pending','approved','processing','completed')`);
+         AND metadata->>'chargeback' IS NULL AND status IN ('pending','approved','processing','completed')`);
     this.set(Number(row.age));
   },
 }));
@@ -93,6 +95,8 @@ router.get('/metrics', async (req, res, next) => {
     for (const [lane, age] of Object.entries(health.dispatchLagSeconds)) laneOverdue.set({ lane }, age);
     stalled.set(health.stalled);
     failed.set(health.failed);
+    unfunded.set(health.unfunded);
+    exceptions.set(health.exceptions);
     dead.set(health.deadLetters ?? NaN);
     redisUp.set(Number(health.redis));
     for (const [worker, up] of Object.entries(health.workers)) workers.set({ worker }, Number(up));

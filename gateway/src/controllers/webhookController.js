@@ -1,5 +1,7 @@
 const { constructWebhookEvent } = require('../services/paymentService');
 const { receiveCallback } = require('../services/charge');
+const { openChargeback } = require('../services/chargebacks');
+const { receiveRefund } = require('../services/providerReconcile');
 const { validId } = require('../utils/money');
 const config = require('../config');
 
@@ -22,6 +24,10 @@ async function handleStripe(req, res, next) {
     if (event.livemode === false && validId(id) && ((event.type === 'payment_intent.succeeded' && intent.status === 'succeeded') ||
         (event.type === 'payment_intent.canceled' && intent.status === 'canceled'))) {
       await receiveCallback(id, intent, event.id);
+    }
+    if (event.livemode === false && event.type.startsWith('charge.dispute.')) await openChargeback(intent);
+    if (event.livemode === false && ['refund.failed', 'refund.updated', 'charge.refund.updated'].includes(event.type)) {
+      await receiveRefund(intent);
     }
     return res.json({ received: true });
   } catch (err) {
