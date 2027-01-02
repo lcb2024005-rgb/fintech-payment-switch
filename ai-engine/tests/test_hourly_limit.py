@@ -45,7 +45,10 @@ def wallet(database, monkeypatch):
     for user in (sender, recipient):
         conn.execute("INSERT INTO users(id,email,password_hash) VALUES(%s,%s,'unused')",
                      (user, f"{user}@example.test"))
-        conn.execute("INSERT INTO wallets(user_id,balance) VALUES(%s,100000)", (user,))
+        conn.execute("""WITH funded AS (
+            INSERT INTO wallets(user_id,balance) VALUES(%s,100000) RETURNING user_id,balance
+            ) INSERT INTO ledger_entries(payment_id,recipient_id,amount,type,status)
+              SELECT gen_random_uuid(),user_id,balance,'topup','completed' FROM funded""", (user,))
 
     def payment(offset, amount):
         payment_id = str(uuid4())

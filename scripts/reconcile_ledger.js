@@ -15,7 +15,7 @@ if (require.main === module) {
       console.table(rows);
       process.exitCode = 1;
     } else {
-      console.log('Wallet balances match recorded top-ups and settlements. No flagged entries.');
+      console.log('Wallet balances match the journal postings. No flagged entries.');
     }
   }).catch(err => {
     console.error(err.message);

@@ -201,6 +201,8 @@ test('reviewers cannot decide their own dispute; concurrent approval creates one
   await refund(to,id,1).expect(409);
   assert.equal((await getWallet(from)).balance,100);
   assert.equal((await getWallet(to)).balance,0);
+  const legs = await run('SELECT user_id,amount FROM journal_postings WHERE payment_id=$1 ORDER BY amount',payment_id);
+  assert.deepEqual(legs.rows,[{user_id:to,amount:'-50.00'},{user_id:from,amount:'50.00'}]);
   assert.equal((await get(operator,'admin/cases?queue=activity')).body.cases[0].action,'approved');
   assert.deepEqual(await reconcile(pool),[]);
 });

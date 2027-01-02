@@ -2,7 +2,7 @@
 
 ## Start or upgrade
 
-A fresh Compose volume runs the base schema, migration 003 for operations, migration 004 for recovery and migration 005 for chargebacks. For an existing v2 database, take a restorable backup, stop all writers and apply all three migrations in that order. Earlier versions require [the integrity migration](payment-integrity.md#upgrading-an-existing-database) first. Test the upgrade against a copy. The migration can be run again. It adds the operator flag, case and activity tables, refund references and indexes.
+A fresh Compose volume runs the base schema with the [journal](payment-integrity.md#double-entry-ledger), migration 003 for operations, migration 004 for recovery and migration 005 for chargebacks. For an existing v2 database, follow the [upgrade steps](recovery.md#upgrade) through 007. Keep writers stopped and verify the old balances before 007. Earlier versions require [the integrity migration](payment-integrity.md#upgrading-an-existing-database) first. Test the upgrade against a copy.
 
 With the default local Compose settings and PostgreSQL running, use these PowerShell commands from the repository root. Clear any host-only `DATABASE_URL` override before Compose commands.
 
@@ -14,10 +14,13 @@ Get-Content -Raw scripts/migrations/004_recovery.sql | docker compose exec -T po
 if ($LASTEXITCODE -ne 0) { throw 'Migration 004 failed' }
 Get-Content -Raw scripts/migrations/005_chargebacks.sql | docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U gateway_user -d payments_db
 if ($LASTEXITCODE -ne 0) { throw 'Migration 005 failed' }
-docker compose up --build -d
+
+# Only after verifying existing balances against the old ledger
+Get-Content -Raw scripts/migrations/007_journal.sql | docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U gateway_user -d payments_db
+if ($LASTEXITCODE -ne 0) { throw 'Migration 007 failed' }
 ```
 
-Run reconciliation and check unresolved [provider reviews](recovery.md#provider-review). Do not mix old and new consumers. Older workers cannot post refunds. If a rollback is needed, stop the writers, preserve the new entries and reconcile provider outcomes before restoring any snapshot.
+In a separate host shell, set `DATABASE_URL` to the local database on 127.0.0.1 port 5432 and run `npm --prefix gateway run reconcile` with the updated gateway dependencies installed. Investigate findings and check unresolved [provider reviews](recovery.md#provider-review). Then run `docker compose up --build -d` in the original shell. Do not mix old and new consumers. If a rollback is needed, stop the writers, preserve the new entries and reconcile provider outcomes before restoring any snapshot.
 
 ## Grant access
 
@@ -112,7 +115,9 @@ By default all services share one database user. [Migration 006](../scripts/migr
 | --- | --- |
 | Gateway and charge worker | Insert a settlement, mark a payment settled without one, change an amount, or grant operator or reviewer access |
 | Fraud engine | Read or change a wallet, or read accounts, password hashes and sessions |
-| Ledger | Change a fraud score or amount, or read accounts, password hashes and sessions |
+| Ledger | Change a fraud score or amount, or read user profiles, password hashes and sessions |
+
+The gateway and ledger can read the `journal_postings` view. No service role can write journal tables directly. Triggers run with the schema owner's rights and a fixed schema search path. Keep schema creation rights restricted to trusted administrators. The gateway and ledger still update cached balances, which reconciliation checks against the journal.
 
 For a new Compose volume, set `GATEWAY_DB_PASSWORD`, `FRAUD_DB_PASSWORD` and `LEDGER_DB_PASSWORD` in `.env` to different URL-safe values:
 

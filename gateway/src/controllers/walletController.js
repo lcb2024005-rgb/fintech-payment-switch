@@ -63,14 +63,18 @@ async function topUp(req, res, next) {
     }
   }
   return transact(req, res, next, 'topup', async (client, key) => {
-    const updated = await client.query(
-      `UPDATE wallets SET balance=balance+$1 WHERE (id=$2 OR user_id=$2) AND user_id=$3
-       AND currency='USD' RETURNING balance`, [decimal(units), walletId, userId]);
-    if (!updated.rowCount) return { status: 404, body: { error: 'Wallet not found' } };
-    await client.query(
+    const id = randomUUID();
+    // The completed top-up creates a journal pair in this transaction.
+    const funding = await client.query(
       `INSERT INTO ledger_entries(payment_id,recipient_id,amount,currency,type,status,idempotency_key,description)
-       VALUES ($1,$2,$3,'USD','topup','completed',$4,'Simulated wallet top-up')`,
-      [randomUUID(), userId, decimal(units), key]);
+       SELECT $1,user_id,$2,'USD','topup','completed',$3,'Simulated wallet top-up'
+       FROM wallets WHERE (id=$4 OR user_id=$4) AND user_id=$5 AND currency='USD' FOR UPDATE`,
+      [id, decimal(units), key, walletId, userId]);
+    if (!funding.rowCount) return { status: 404, body: { error: 'Wallet not found' } };
+    const updated = await client.query(
+      `UPDATE wallets w SET balance=w.balance+p.amount FROM journal_postings p
+       WHERE p.payment_id=$1 AND p.user_id=w.user_id AND w.user_id=$2 RETURNING w.balance`, [id, userId]);
+    if (!updated.rowCount) throw Error('Missing top-up posting');
     return { status: 200, body: {
       message: 'Wallet topped up successfully',
       wallet: { userId, amountAdded: units / 100, newBalance: Number(updated.rows[0].balance), currency: 'USD' },

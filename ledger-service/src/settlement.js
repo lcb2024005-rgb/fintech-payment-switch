@@ -23,6 +23,18 @@ function isPaymentId(id) {
   return typeof id === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id);
 }
 
+// Inserting receipts posts both legs through the statement trigger. Apply
+// their net change once per locked wallet, even for opposing payments.
+async function applyPostings(client, ids, walletCount) {
+  const result = await client.query(
+    `UPDATE wallets w SET balance=w.balance+d.change FROM (
+       SELECT user_id,sum(amount) AS change FROM journal_postings
+       WHERE payment_id=ANY($1::uuid[]) GROUP BY user_id
+     ) d WHERE w.user_id=d.user_id`, [ids]);
+  if (result.rowCount !== walletCount) throw Error('Missing settlement postings');
+  await client.query("UPDATE ledger_entries SET status='settled' WHERE payment_id=ANY($1::uuid[])", [ids]);
+}
+
 async function settle({ payment_id: id }) {
   if (!isPaymentId(id)) {
     return false;
@@ -67,9 +79,7 @@ async function settle({ payment_id: id }) {
       `INSERT INTO settlements(payment_id,sender_id,recipient_id,amount,currency,fraud_score)
        VALUES ($1,$2,$3,$4,$5,$6)`, [id, sender, recipient, amount, currency, score]);
     // A nonnegative check constraint makes insufficient funds roll back the entire posting.
-    await client.query('UPDATE wallets SET balance=balance-$1 WHERE user_id=$2', [amount, sender]);
-    await client.query('UPDATE wallets SET balance=balance+$1 WHERE user_id=$2', [amount, recipient]);
-    await client.query("UPDATE ledger_entries SET status='settled' WHERE payment_id=$1", [id]);
+    await applyPostings(client, [id], 2);
     await client.query('COMMIT');
     return true;
   } catch (err) {
@@ -100,23 +110,16 @@ async function settleMany(ids) {
     const wallets = await client.query(
       "SELECT user_id FROM wallets WHERE user_id=ANY($1::uuid[]) AND currency='USD' ORDER BY user_id FOR UPDATE", [users]);
     const present = new Set(wallets.rows.map(row => row.user_id));
-    const ready = rows.filter(row => present.has(row.sender_id) && present.has(row.recipient_id))
-      .map(row => row.payment_id);
+    const payments = rows.filter(row => present.has(row.sender_id) && present.has(row.recipient_id));
+    const ready = payments.map(row => row.payment_id);
     if (ready.length) {
-      // The unique payment ID still limits each transfer to one posting.
+      // Each payment ID can produce only one receipt and one journal entry.
       await client.query(
         `INSERT INTO settlements(payment_id,sender_id,recipient_id,amount,currency,fraud_score)
          SELECT payment_id,sender_id,recipient_id,amount,currency,fraud_score FROM ledger_entries
          WHERE payment_id=ANY($1::uuid[])`, [ready]);
-      await client.query(
-        `UPDATE wallets w SET balance=w.balance+d.change FROM (
-           SELECT user_id,sum(change) AS change FROM (
-             SELECT sender_id AS user_id,-amount AS change FROM settlements WHERE payment_id=ANY($1::uuid[])
-             UNION ALL SELECT recipient_id,amount FROM settlements WHERE payment_id=ANY($1::uuid[])
-           ) legs GROUP BY user_id
-         ) d WHERE w.user_id=d.user_id`, [ready]);
-      await client.query(
-        "UPDATE ledger_entries SET status='settled' WHERE payment_id=ANY($1::uuid[])", [ready]);
+      const affected = new Set(payments.flatMap(row => [row.sender_id, row.recipient_id]));
+      await applyPostings(client, ready, affected.size);
     }
     await client.query('COMMIT');
     for (const id of ready) posted.add(id);
